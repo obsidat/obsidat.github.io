@@ -3,20 +3,6 @@ import { scryptToBase58Async } from "../utils";
 import { filepathToRkey } from "../filepath-to-rkey";
 
 /**
- * Metadata to be serialized as CBOR and stored in AGE encrypted form in the vault record.
- */
-export interface VaultMetadata {
-    files: Record<string, VaultMetadataFile>;
-}
-
-export interface VaultMetadataFile {
-    /** Base58 encoded, cryptographically secure random string (16 bytes) */
-    rkey: string;
-    /** Base58 encoded, cryptographically secure random string (32 bytes) */
-    passphrase: string;
-}
-
-/**
  * Encrypted file metadata to be serialized as CBOR and encrypted with AGE to be included in the file record
  * as an inline byte stream.
  */

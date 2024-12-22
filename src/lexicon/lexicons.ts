@@ -12,6 +12,8 @@ The file TID is not accurate to record or file creation date. */
             $type: "io.github.obsidat.file";
             /** The AGE encrypted file contents. */
             body: At.Blob;
+            /** The file passphrase, encrypted using the vault passphrase. */
+            encryptedFilePassphrase: At.Bytes;
             /** The AGE encrypted CBOR record containing file metadata following the FileMetadata interface specification in `src\sync\index.ts` */
             metadata: At.Bytes;
             /** This record's creation date. */

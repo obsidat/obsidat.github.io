@@ -18,6 +18,7 @@ defs:
         - body
         - metadata
         - recordCreatedAt
+        - encryptedFilePassphrase
       properties:
         version:
           type: integer
@@ -27,6 +28,10 @@ defs:
           type: blob
           description: >-
             The AGE encrypted file contents.
+        encryptedFilePassphrase:
+          type: bytes
+          description: >-
+            The file passphrase, encrypted using the vault passphrase.
         metadata:
           type: bytes
           description: >-

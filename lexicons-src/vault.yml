@@ -17,11 +17,6 @@ defs:
         name:
           type: string
           description: The vault's name.
-        metadata:
-          type: bytes
-          description: >-
-            The AGE encrypted CBOR record containing vault metadata following the VaultMetadata interface
-            specification in `src\sync\index.ts`
         vaultCreatedAt:
           type: string
           format: datetime

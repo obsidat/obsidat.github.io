@@ -11,7 +11,7 @@ import { getVaultMetadata } from "./vault-metadata";
 import { XRPCEx } from "../utils/xrpc-ex";
 import type { KittyAgent } from "../utils/kitty-agent";
 
-const VERSION = 7;
+const VERSION = 8;
 
 export async function doPush(agent: KittyAgent, plugin: MyPlugin) {
     const { app, settings } = plugin;
@@ -92,7 +92,9 @@ export async function doPush(agent: KittyAgent, plugin: MyPlugin) {
 
         const perFilePassphrase = vaultMetadata.files[file.path].passphrase;
 
-        const [encryptedFileData, encryptedFileMeta] = await Promise.all([
+        const [encryptedFilePassphrase, encryptedFileData, encryptedFileMeta] = await Promise.all([
+            encryptInlineData(new TextEncoder().encode(perFilePassphrase), settings.passphrase),
+
             encryptBlob(fileData, perFilePassphrase),
 
             encryptInlineData(encodeCbor({
@@ -117,6 +119,7 @@ export async function doPush(agent: KittyAgent, plugin: MyPlugin) {
             $type: 'io.github.obsidat.file',
             body: blob,
             metadata: encryptedFileMeta,
+            encryptedFilePassphrase,
             recordCreatedAt: new Date().toISOString(),
             version: VERSION,
         } satisfies IoGithubObsidatFile.Record;
