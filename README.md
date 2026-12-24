@@ -6,6 +6,8 @@ Version 2 stores vault files in a personal AT Protocol space and requires a Spac
 
 Create or join a vault in the plugin settings. Encryption is optional and chosen when the vault is created. Without encryption, the PDS host can read the vault; with encryption, losing the passphrase means losing access to its encrypted contents. Merge-base files are stored as plaintext in the local plugin directory even for encrypted vaults. Hidden files and folders are not synced, except for the Obsidian settings described below.
 
+Files are skipped, with a notice, if any part of their path contains `\ : * ? " < > |` or ends with a dot or space, because Windows or Android cannot create them. Rename them to sync them.
+
 Each device can opt in to syncing app settings (including hotkeys and core plugins) and appearance (including themes and CSS snippets). A device that turns this on takes the vault's version of each file first; after that, the newest change wins. Files are copied to `config-backup` in the plugin directory before sync replaces or removes them, and the 10 most recent backups are kept. Most changes need an Obsidian reload to take effect. Devices with a different config folder name keep separate settings. Workspace layout and community plugins are never synced.
 
 Automatic sync pushes local edits and polls for remote changes. Markdown and text changes can be merged; unresolved conflicts retain a separate copy. The protocol does not provide compare-and-swap for space writes, so simultaneous writes can still overwrite each other in the window after the plugin's pre-write check.

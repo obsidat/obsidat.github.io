@@ -1,14 +1,14 @@
 import { Notice, TFile, type App, type EventRef } from 'obsidian';
 import { XrpcResponseError } from '@atproto/lex';
 import { io } from '../lexicons/index.js';
-import { classifyError, InvalidRemoteFileError, parseCid, type RemoteVault } from '../remote';
+import { classifyError, InvalidRemoteFileError, isValidMeta, parseCid, type RemoteVault } from '../remote';
 import { fromBase64, fromUtf8, sha256Hex, toBase64, utf8 } from './bytes';
 import type { VaultCodec } from './codec';
 import { configCategory, isConfigPath, type ConfigCategory } from './config-rules';
 import { VaultFiles, type LocalFiles } from './files';
 import { conflictCopyPath, isMergeable, mergeText } from './merge';
 import { planSync, type Action, type BaseEntry, type LocalFile, type RemoteFile } from './planner';
-import { isSyncable } from './rules';
+import { isPortable, isSyncable } from './rules';
 import type { SyncState } from './state';
 import type { BaseCache, StateStore } from './store';
 
@@ -75,6 +75,7 @@ export class SyncEngine {
   private readonly notes: LocalFiles;
   private readonly rejoining = new Set<ConfigCategory>();
   private configApplied = false;
+  private readonly reportedNames = new Set<string>();
   private readonly visibility = () => { if (!document.hidden) this.requestSync('poll'); };
 
   constructor(private readonly deps: SyncEngineDeps) { this.notes = new VaultFiles(deps.app); }
@@ -162,7 +163,16 @@ export class SyncEngine {
   private accepts(path: string, size: number): boolean {
     const rules = this.rules();
     const category = configCategory(path, this.deps.app.vault.configDir);
-    return category ? size <= rules.maxFileBytes && this.deps.getSettings().configSync[category] : isSyncable(path, rules, size);
+    return category ? size <= rules.maxFileBytes && this.deps.getSettings().configSync[category] : isSyncable(path, rules, size) && isPortable(path);
+  }
+
+  private reportNames(paths: string[]): void {
+    const added = paths.filter(path => !this.reportedNames.has(path));
+    if (!added.length) return;
+    for (const path of added) this.reportedNames.add(path);
+    const more = added.length > 3 ? ` and ${added.length - 3} more` : '';
+    new Notice(`ATProto Sync: not synced because some devices do not allow the name: ${added.slice(0, 3).join(', ')}${more}. ` +
+      'File and folder names cannot contain \\ : * ? " < > | or end with a dot or space.', 15000);
   }
 
   private isConfig(path: string): boolean { return isConfigPath(path, this.deps.app.vault.configDir); }
@@ -257,6 +267,8 @@ export class SyncEngine {
     const allLocal = new Map(files.map(file => [file.path, file]));
     const local = new Map<string, LocalFile>();
     const excluded = new Set<string>();
+    const unportable = files.map(file => file.path).filter(path => !isPortable(path) && isSyncable(path, this.rules(), 0));
+    this.reportNames(unportable);
     let scanned = 0;
     await parallel(files, 8, async file => {
       scanned++;
@@ -322,7 +334,8 @@ export class SyncEngine {
     if (wroteRemote) await this.pull(remote, state);
     this.backoff = 0;
     this.restartTimers();
-    this.deps.onStatus('idle', failures ? `${failures} files failed` : `Synced ${new Date().toLocaleTimeString()}`);
+    const skipped = unportable.length ? `, ${unportable.length} skipped because of their names` : '';
+    this.deps.onStatus('idle', (failures ? `${failures} files failed` : `Synced ${new Date().toLocaleTimeString()}`) + skipped);
   }
 
   private async readUnchanged(path: string, scanned: LocalFile | undefined): Promise<Uint8Array | null> {
@@ -390,6 +403,7 @@ export class SyncEngine {
     if (action.kind === 'upload') {
       const current = await this.readUnchanged(path, l);
       if (!current || !l) { this.rerun = true; return false; }
+      if (!isValidMeta(l)) throw new Error('Other devices would reject this file');
       const rkey = await this.deps.codec.rkeyFor(path);
       if (await remote.getFileCid(rkey) !== (state.mirror[rkey]?.cid ?? null)) { this.rerun = true; return false; }
       const stored = await this.deps.codec.encodeBlob(current, rkey);

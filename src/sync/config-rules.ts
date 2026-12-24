@@ -1,3 +1,5 @@
+import { isPortable } from './rules';
+
 export type ConfigCategory = 'core' | 'appearance';
 
 /** Device-specific, obsolete, or able to enable community plugins. */
@@ -8,7 +10,7 @@ const NEVER_SYNCED: Record<string, true> = {
 // Lowercase only, no dots or `~`: rejects Syncthing conflict copies, and spellings such as
 // `Community-Plugins.json` or `COMMUN~1.JSON` that some file systems resolve to a file we refuse to sync.
 const CORE_FILE = /^[a-z0-9-]+\.json$/;
-const UNSAFE_NAME = /[~\\:<>"|?*\x00-\x1f\x7f]|\.sync-conflict-|^\.|[. ]$|^$/;
+const REFUSED_NAME = /~|\.sync-conflict-|^\./;
 
 export function isConfigPath(path: string, configDir: string): boolean {
   return path.startsWith(`${configDir}/`);
@@ -23,7 +25,7 @@ export function configCategory(path: string, configDir: string): ConfigCategory 
     if (!CORE_FILE.test(first) || NEVER_SYNCED[first]) return null;
     return first === 'appearance.json' ? 'appearance' : 'core';
   }
-  if (UNSAFE_NAME.test(name)) return null;
+  if (!isPortable(name) || REFUSED_NAME.test(name)) return null;
   if (first === 'snippets' && parts.length === 2 && name.endsWith('.css')) return 'appearance';
   if (first === 'themes' && parts.length === 3 && (file === 'manifest.json' || file === 'theme.css')) return 'appearance';
   return null;

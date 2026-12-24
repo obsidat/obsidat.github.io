@@ -2,7 +2,7 @@ import { type BlobRef, type Client, type DidString, type LexMap, asDatetimeStrin
 import { lexicons, personalspace, SpaceClient, SpaceManager, type SpaceReader } from '@atproto/lex-space';
 import { io } from './lexicons/index.js';
 import { toBase32Lower } from './sync/bytes';
-import type { FileRecordFields, VaultCodec, WrappedKey } from './sync/codec';
+import type { FileMeta, FileRecordFields, VaultCodec, WrappedKey } from './sync/codec';
 import type { RemoteFile } from './sync/planner';
 
 export { parseCid };
@@ -72,10 +72,16 @@ export class InvalidRemoteFileError extends Error {
   }
 }
 
-function validPath(path: unknown): path is string {
-  return typeof path === 'string' && path.length > 0 && path.length <= 4096 &&
-    !/[\\:<>"|?*\x00-\x1f\x7f]/.test(path) &&
-    path.split('/').every(part => part.length > 0 && part !== '.' && part !== '..' && !/[. ]$/.test(part));
+/**
+ * Checked before uploading as well as after downloading, because one invalid record stops every device from syncing.
+ * Names that only some platforms allow are valid here; the sync engine skips those files.
+ */
+export function isValidMeta(meta: FileMeta): boolean {
+  return typeof meta.path === 'string' && meta.path.length <= 4096 &&
+    meta.path.split('/').every(part => part !== '' && part !== '.' && part !== '..') &&
+    Number.isSafeInteger(meta.size) && meta.size >= 0 &&
+    Number.isSafeInteger(meta.mtime) && meta.mtime >= 0 &&
+    typeof meta.hash === 'string' && /^[0-9a-f]{64}$/.test(meta.hash);
 }
 
 export class RemoteVault {
@@ -119,10 +125,7 @@ export class RemoteVault {
     try {
       const parsed = io.github.obsidat.sync.file.$parse(record);
       const meta = await codec.decodeMeta(parsed, rkey);
-      if (!meta || !validPath(meta.path) || !Number.isSafeInteger(meta.size) || meta.size < 0 ||
-          !Number.isSafeInteger(meta.mtime) || meta.mtime < 0 ||
-          typeof meta.hash !== 'string' || !/^[0-9a-f]{64}$/.test(meta.hash) ||
-          await codec.rkeyFor(meta.path) !== rkey) throw new Error('Invalid file metadata');
+      if (!meta || !isValidMeta(meta) || await codec.rkeyFor(meta.path) !== rkey) throw new Error('Invalid file metadata');
       return { rkey, cid, blobCid: getBlobCid(parsed.blob).toString(), path: meta.path, size: meta.size, hash: meta.hash, mtime: meta.mtime };
     } catch (cause) {
       throw new InvalidRemoteFileError(rkey, cause);

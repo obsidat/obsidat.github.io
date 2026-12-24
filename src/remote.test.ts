@@ -15,7 +15,13 @@ describe('remote file validation', () => {
     const record = { $type: 'io.github.obsidat.sync.file', blob, updatedAt: '2026-01-01T00:00:00.000Z', deviceId: 'device', ...await codec.encodeMeta(meta, rkey) };
     expect(await vault.toRemoteFile(rkey, 'record-cid', record, codec)).toEqual({ rkey, cid: 'record-cid', blobCid, ...meta });
   });
-  it.each(['../outside.md', '/absolute.md', 'a/../b', 'a\\b', 'C:/outside', 'a//b', 'a/./b', 'a/evil\u0000.md'])('rejects unsafe path %s', async path => {
+  it.each(['What?.md', 'a: b.md', 'Etc./note.md'])('accepts %s, which only some platforms allow', async path => {
+    const codec = createCodec(null);
+    const rkey = await codec.rkeyFor(path);
+    const record = { $type: 'io.github.obsidat.sync.file', blob, updatedAt: '2026-01-01T00:00:00.000Z', deviceId: 'device', ...meta, path };
+    expect((await vault.toRemoteFile(rkey, 'cid', record, codec)).path).toBe(path);
+  });
+  it.each(['../outside.md', '/absolute.md', 'a/../b', 'a//b', 'a/./b', ''])('rejects unsafe path %j', async path => {
     const codec = createCodec(null);
     const rkey = await codec.rkeyFor(path);
     const record = { $type: 'io.github.obsidat.sync.file', blob, updatedAt: '2026-01-01T00:00:00.000Z', deviceId: 'device', ...meta, path };

@@ -102,6 +102,45 @@ describe('sync progress', () => {
   });
 });
 
+describe('names some platforms refuse', () => {
+  const name = 'What?.md';
+  const record = (rkey: string, path: string) => ({ collection, rkey, cid: cid(rkey), record: { path } });
+  const snapshot = (...records: ReturnType<typeof record>[]) => ({ type: 'snapshot', head: { rev: 'new', state: new Uint8Array([2]) }, records });
+
+  it('skips the file and uploads the rest', async () => {
+    const env = await setup({ local: { [name]: 'a', 'Etc./b.md': 'b', 'ok.md': 'c' } });
+    await cycle(env);
+    expect(vi.mocked(env.remote.putFile).mock.calls.map(([, fields]) => fields.path)).toEqual(['ok.md']);
+    expect(env.statuses).not.toContain('error');
+  });
+
+  it('ignores one already in the vault and still downloads the rest', async () => {
+    const env = await setup({ pull: snapshot(record('bad', name), record('good', 'ok.md')) });
+    await cycle(env);
+    expect(env.vault.createBinary).toHaveBeenCalledOnce();
+    expect(env.vault.createBinary.mock.calls[0][0]).toBe('ok.md');
+    expect(env.remote.deleteFile).not.toHaveBeenCalled();
+    expect(env.statuses).not.toContain('error');
+  });
+
+  it('leaves both copies alone on the device that uploaded it', async () => {
+    const state = emptyState('vault');
+    state.base[name] = { rkey: 'bad', hash: await sha256Hex(utf8('old')) };
+    const env = await setup({ state, local: { [name]: 'edited' }, pull: snapshot(record('bad', name)) });
+    await cycle(env);
+    expect(env.app.fileManager.trashFile).not.toHaveBeenCalled();
+    expect(env.remote.deleteFile).not.toHaveBeenCalled();
+    expect(env.remote.putFile).not.toHaveBeenCalled();
+  });
+
+  it('refuses to upload metadata that other devices would reject', async () => {
+    const env = await setup({ local: { 'old.md': 'a', 'ok.md': 'b' } });
+    env.files.get('old.md')!.stat.mtime = -1;
+    await cycle(env);
+    expect(vi.mocked(env.remote.putFile).mock.calls.map(([, fields]) => fields.path)).toEqual(['ok.md']);
+  });
+});
+
 describe('config sync', () => {
   const path = '.obsidian/app.json';
   // The remote text is always 'old'.
