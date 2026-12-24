@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const sdk = vi.hoisted(() => ({ authorize: vi.fn(), callback: vi.fn(), state: '' }));
+type Hooks = { onSessionDeleted(did: string): void; onSessionUpdated(did: string): void };
+const sdk = vi.hoisted(() => ({ authorize: vi.fn(), callback: vi.fn(), state: '', hooks: undefined as unknown }));
 vi.mock('@atproto/oauth-client-browser', () => ({
   BrowserOAuthClient: class {
+    constructor(options: unknown) { sdk.hooks = options; }
     authorize = sdk.authorize;
     callback = sdk.callback;
   },
@@ -58,5 +60,35 @@ describe('external OAuth callback', () => {
     sdk.callback.mockRejectedValue(new OAuthCallbackError(new URLSearchParams(), 'Unknown authorization session'));
     await other.handleCallback({ state: 'server-state', error: 'access_denied' });
     await rejected;
+  });
+});
+
+describe('session deletion', () => {
+  const did = 'did:plc:alice';
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('does not report signed out when sign-in replaces the session', () => {
+    const auth = new AtprotoAuth();
+    auth.onSignedOut = vi.fn();
+    auth.onSessionStored = vi.fn();
+    const hooks = sdk.hooks as Hooks;
+    hooks.onSessionDeleted(did);
+    hooks.onSessionUpdated(did);
+    vi.runAllTimers();
+    expect(auth.onSignedOut).not.toHaveBeenCalled();
+    expect(auth.onSessionStored).toHaveBeenCalledWith(did);
+  });
+
+  it('reports one sign-out when the session is really gone', () => {
+    const auth = new AtprotoAuth();
+    auth.onSignedOut = vi.fn();
+    const hooks = sdk.hooks as Hooks;
+    hooks.onSessionDeleted(did);
+    hooks.onSessionDeleted(did);
+    hooks.onSessionUpdated('did:plc:bob');
+    vi.runAllTimers();
+    expect(auth.onSignedOut).toHaveBeenCalledTimes(1);
+    expect(auth.onSignedOut).toHaveBeenCalledWith(did);
   });
 });

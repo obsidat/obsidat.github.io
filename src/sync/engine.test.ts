@@ -5,7 +5,7 @@ import { createCodec } from './codec';
 import { sha256Hex, utf8 } from './bytes';
 import { emptyState, type SyncState } from './state';
 import type { BaseCache, StateStore } from './store';
-import { SyncEngine, type SyncSettings } from './engine';
+import { SyncEngine, type SyncProgress, type SyncSettings } from './engine';
 import { io } from '../lexicons/index.js';
 
 vi.mock('obsidian', () => {
@@ -52,9 +52,10 @@ async function setup(options: { state?: SyncState; local?: Record<string, string
   const store = { load: vi.fn(async () => state), save: vi.fn(async () => {}), clear: vi.fn() } as unknown as StateStore;
   const cache = { get: vi.fn(), set: vi.fn(), delete: vi.fn() } as unknown as BaseCache;
   const statuses: string[] = [];
-  const engine = new SyncEngine({ app, codec, getRemote: async () => remote, getSettings: () => settings, store, baseCache: cache, onStatus: s => statuses.push(s), confirm: async () => true });
+  const progress: SyncProgress[] = [];
+  const engine = new SyncEngine({ app, codec, getRemote: async () => remote, getSettings: () => settings, store, baseCache: cache, onStatus: (s, _detail, p) => { statuses.push(s); if (p) progress.push(p); }, confirm: async () => true });
   engine.start();
-  return { engine, state, remote, vault, app, store, statuses, files, content, codec };
+  return { engine, state, remote, vault, app, store, statuses, progress, files, content, codec };
 }
 
 async function cycle(env: { engine: SyncEngine; statuses: string[]; store: StateStore }) {
@@ -63,6 +64,25 @@ async function cycle(env: { engine: SyncEngine; statuses: string[]; store: State
   await vi.waitFor(() => expect(env.store.save).toHaveBeenCalled());
   env.engine.stop();
 }
+
+describe('sync progress', () => {
+  it('counts every file up to the total, including failed ones', async () => {
+    const env = await setup({ local: { 'a.md': 'a', 'b.md': 'b', 'c.md': 'c' } });
+    vi.mocked(env.remote.uploadBlob).mockRejectedValueOnce(new Error('upload failed'));
+    await cycle(env);
+    const syncing = env.progress.filter(p => p.phase === 'Syncing');
+    expect(env.progress.some(p => p.phase === 'Scanning' && p.total === 3)).toBe(true);
+    expect(syncing[0]).toEqual({ phase: 'Syncing', done: 0, total: 3 });
+    expect(syncing.at(-1)).toEqual({ phase: 'Syncing', done: 3, total: 3 });
+    expect(env.statuses.at(-1)).toBe('idle');
+  });
+
+  it('reports no progress when nothing changed', async () => {
+    const env = await setup();
+    await cycle(env);
+    expect(env.progress).toEqual([]);
+  });
+});
 
 describe('sync engine safety', () => {
   it.each(['snapshot', 'changes'])('does not commit any %s when a later record is invalid', async type => {

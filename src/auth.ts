@@ -16,21 +16,35 @@ type Pending = {
   channel: BroadcastChannel;
 };
 
+/** Signing in deletes the account's previous session right before storing the new one. */
+const SESSION_REPLACE_MS = 2000;
+
 export class AtprotoAuth {
   private readonly client: BrowserOAuthClient;
   private pending?: Pending;
   private readonly sessions = new Map<string, Promise<OAuthSession>>();
   private readonly clients = new Map<string, Promise<Client>>();
-  onSignedOut: () => void = () => {};
+  private readonly deletions = new Map<string, ReturnType<typeof setTimeout>>();
+  onSignedOut: (did: string) => void = () => {};
+  onSessionStored: (did: string) => void = () => {};
 
   constructor() {
     this.client = new BrowserOAuthClient({
       clientMetadata: OAUTH_METADATA as OAuthClientMetadataInput,
       handleResolver: 'https://bsky.social',
-      onSessionDeleted: () => {
-        this.sessions.clear();
-        this.clients.clear();
-        this.onSignedOut();
+      // Both hooks also fire for changes made by other vault windows.
+      onSessionDeleted: did => {
+        this.forget(did);
+        clearTimeout(this.deletions.get(did));
+        this.deletions.set(did, setTimeout(() => {
+          this.deletions.delete(did);
+          this.onSignedOut(did);
+        }, SESSION_REPLACE_MS));
+      },
+      onSessionUpdated: did => {
+        clearTimeout(this.deletions.get(did));
+        this.deletions.delete(did);
+        this.onSessionStored(did);
       },
     });
   }
@@ -88,10 +102,7 @@ export class AtprotoAuth {
     let session = this.sessions.get(did);
     if (!session) {
       session = this.client.restore(did).catch((error: unknown) => {
-        if (this.sessions.get(did) === session) {
-          this.sessions.delete(did);
-          this.clients.delete(did);
-        }
+        if (this.sessions.get(did) === session) this.forget(did);
         throw error;
       });
       this.sessions.set(did, session);
@@ -110,12 +121,19 @@ export class AtprotoAuth {
 
   async signOut(did: string): Promise<void> {
     try { await this.client.revoke(did); }
-    finally { this.sessions.delete(did); this.clients.delete(did); }
+    finally { this.forget(did); }
   }
 
   async dispose(): Promise<void> {
     if (this.pending) this.finish(this.pending.state, undefined, new Error('Sign-in cancelled'));
+    for (const timer of this.deletions.values()) clearTimeout(timer);
+    this.deletions.clear();
     await this.client[Symbol.asyncDispose]();
+  }
+
+  private forget(did: string): void {
+    this.sessions.delete(did);
+    this.clients.delete(did);
   }
 
   private matches(state?: string, oauthState?: string): boolean {

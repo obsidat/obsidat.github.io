@@ -14,6 +14,10 @@ node_modules
 # obsidian
 data.json
 
+# Sync state: contains note paths and plaintext note contents
+/sync-state.json
+/base/
+
 # Exclude macOS Finder (System Explorer) View States
 .DS_Store
 

@@ -5,13 +5,20 @@ import { deleteVault, RemoteVault } from './remote';
 import { loadSettings, secretId, type Settings } from './settings';
 import { fromBase64 } from './sync/bytes';
 import { createCodec } from './sync/codec';
-import { SyncEngine, type SyncStatus } from './sync/engine';
+import { SyncEngine, type SyncProgress, type SyncStatus } from './sync/engine';
 import { BaseCache, StateStore } from './sync/store';
 import { ConfirmModal } from './ui/connect';
 import { SyncSettingsTab } from './ui/settings-tab';
 import { shareClosure } from './share/closure';
 import { ShareModal } from './share/modal';
 import { shareFiles, unshareFile } from './share/share';
+
+const STATUS_LABELS: Record<SyncStatus, string> = {
+  syncing: '⟳ Syncing', idle: '✓ Synced', offline: '⚠ Offline', paused: '⏸ Paused',
+  'signed-out': '✕ Sign-in needed', error: '✕ Error', disabled: 'Sync disabled',
+};
+/** Mobile has no status bar, so syncs of at least this many files show a progress notice. */
+const MOBILE_NOTICE_MIN_FILES = 20;
 
 export default class AtprotoSyncPlugin extends Plugin {
   declare settings: Settings;
@@ -20,8 +27,12 @@ export default class AtprotoSyncPlugin extends Plugin {
   store!: StateStore;
   status: SyncStatus = 'disabled';
   statusDetail = '';
+  progress?: SyncProgress;
+  /** Set by the settings tab while it is open. */
+  onStatusChange?: () => void;
   lastSync = 'Never';
   private statusBar?: HTMLElement;
+  private progressNotice?: Notice;
   private generation = 0;
 
   async onload(): Promise<void> {
@@ -29,10 +40,14 @@ export default class AtprotoSyncPlugin extends Plugin {
     await this.saveSettings();
     this.store = new StateStore(this.app, this.manifest.dir!);
     this.auth = new AtprotoAuth();
-    this.auth.onSignedOut = () => {
-      this.engine?.stop();
+    this.auth.onSignedOut = did => {
+      if (did !== this.settings.did) return;
+      void this.stopEngine().catch(error => this.showError(error));
       this.setStatus('signed-out');
       new Notice('ATProto Sync: signed out, reconnect in settings');
+    };
+    this.auth.onSessionStored = did => {
+      if (did === this.settings.did && this.status === 'signed-out') void this.startEngine().catch(error => this.showError(error));
     };
     this.registerObsidianProtocolHandler(PROTOCOL_ACTION, p => { void this.auth.handleCallback(p); });
     if (!Platform.isMobile) {
@@ -70,18 +85,32 @@ export default class AtprotoSyncPlugin extends Plugin {
   showError(error: unknown): void { console.error('ATProto Sync', error); new Notice(`ATProto Sync: ${error instanceof Error ? error.message : String(error)}`); }
   syncNow(): void {
     if (this.engine) this.engine.requestSync('manual');
+    else if (this.status === 'signed-out') new Notice('ATProto Sync: signed out, reconnect in settings');
     else new Notice('ATProto Sync: set up or unlock a vault first');
   }
-  setStatus(status: SyncStatus, detail = ''): void {
-    this.status = status; this.statusDetail = detail;
+  get statusText(): string {
+    return this.progress ? `⟳ ${this.progress.phase} ${this.progress.done}/${this.progress.total}` : STATUS_LABELS[this.status];
+  }
+  setStatus(status: SyncStatus, detail = '', progress?: SyncProgress): void {
+    this.status = status; this.statusDetail = detail; this.progress = progress;
     if (status === 'idle') this.lastSync = detail || new Date().toLocaleString();
-    const labels: Record<SyncStatus, string> = { syncing: '⟳ Syncing', idle: '✓ Synced', offline: '⚠ Offline', paused: '⏸ Paused', 'signed-out': '✕ Sign-in needed', error: '✕ Error', disabled: 'Sync disabled' };
-    this.statusBar?.setText(labels[status]);
+    this.statusBar?.setText(this.statusText);
     if (this.statusBar) this.statusBar.title = detail;
+    if (status !== 'syncing') this.hideProgressNotice();
+    else if (Platform.isMobile && progress && progress.total >= MOBILE_NOTICE_MIN_FILES) {
+      this.progressNotice ??= new Notice('', 0);
+      this.progressNotice.setMessage(`ATProto Sync: ${this.statusText}`);
+    }
+    this.onStatusChange?.();
+  }
+  private hideProgressNotice(): void {
+    this.progressNotice?.hide();
+    this.progressNotice = undefined;
   }
   async stopEngine(): Promise<void> {
     this.generation++;
     const engine = this.engine; this.engine = undefined;
+    this.hideProgressNotice();
     if (engine) await engine.stopAndWait();
   }
   async startEngine(): Promise<void> {
@@ -101,7 +130,7 @@ export default class AtprotoSyncPlugin extends Plugin {
       app: this.app, getSettings: () => this.settings,
       getRemote: async () => new RemoteVault(await this.auth.getClient(did), did, vault.skey),
       codec: createCodec(key), store: this.store, baseCache: new BaseCache(this.app, this.manifest.dir!),
-      onStatus: (status, detail) => { if (this.engine === engine) this.setStatus(status, detail); },
+      onStatus: (status, detail, progress) => { if (this.engine === engine) this.setStatus(status, detail, progress); },
       confirm: async message => (await new ConfirmModal(this.app, message).openResult()) === true,
     });
     this.engine = engine;

@@ -50,19 +50,25 @@ export class SyncSettingsTab extends PluginSettingTab {
     if (s.did && s.did !== did) await p.leaveVault();
     s.did = did; s.handle = handle.trim(); await p.saveSettings(); await p.startEngine();
   }
+  hide(): void {
+    this.plugin.onStatusChange = undefined;
+    super.hide();
+  }
   display(): void {
     const { containerEl } = this; containerEl.empty();
     const p = this.plugin, s = p.settings;
+    const signedOut = p.status === 'signed-out';
     new Setting(containerEl).setName('Account').setHeading();
-    if (!s.did || p.status === 'signed-out') {
+    if (!s.did || signedOut) {
       let handle = s.handle ?? '';
       new Setting(containerEl).setName('Handle').addText(t => t.setPlaceholder('you.example.com').setValue(handle).onChange(v => { handle = v; }))
         .addButton(b => b.setButtonText('Connect').setCta().onClick(() => this.run(() => this.connect(handle))));
     } else {
       new Setting(containerEl).setName(s.handle || 'Connected').setDesc(s.did)
         .addButton(b => b.setButtonText('Sign out').onClick(() => this.run(async () => {
-          const did = s.did!; await p.leaveVault(); await p.auth.signOut(did);
+          const did = s.did!; await p.leaveVault();
           s.did = undefined; s.handle = undefined; await p.saveSettings();
+          await p.auth.signOut(did);
         })));
     }
     if (s.did) {
@@ -87,12 +93,26 @@ export class SyncSettingsTab extends PluginSettingTab {
       }
     }
     new Setting(containerEl).setName('Sync').setHeading();
+    const status = new Setting(containerEl);
+    const bar = status.controlEl.createEl('progress');
+    const lastSync = new Setting(containerEl).setName('Last sync');
+    const updateStatus = () => {
+      status.setName(p.statusText).setDesc(p.statusDetail);
+      bar.toggle(!!p.progress);
+      if (p.progress) { bar.max = p.progress.total; bar.value = p.progress.done; }
+      lastSync.setDesc(p.lastSync);
+    };
+    updateStatus();
+    p.onStatusChange = () => {
+      // The account section depends on being signed in, so it needs a full redraw.
+      if ((p.status === 'signed-out') !== signedOut) this.display();
+      else updateStatus();
+    };
     new Setting(containerEl).setName('Automatic sync').addToggle(t => t.setValue(s.autoSync).onChange(v => { s.autoSync = v; this.run(() => p.saveSettings()); }));
     new Setting(containerEl).setName('Poll interval (seconds)').addSlider(t => t.setLimits(10, 300, 10).setValue(s.pollIntervalSec).setDynamicTooltip().onChange(v => { s.pollIntervalSec = v; p.engine?.restartTimers(); this.run(() => p.saveSettings()); }));
     new Setting(containerEl).setName('Excluded folders').setDesc('One folder per line').addTextArea(t => t.setValue(s.excludedFolders.join('\n')).onChange(v => { s.excludedFolders = v.split('\n').map(x => x.trim()).filter(Boolean); void p.saveSettings().catch(e => p.showError(e)); }));
     new Setting(containerEl).setName('Maximum file size (MB)').addText(t => { t.inputEl.type = 'number'; t.inputEl.min = '1'; t.setValue(String(s.maxFileSizeMB)).onChange(v => { const n = Number(v); if (Number.isFinite(n) && n > 0) { s.maxFileSizeMB = n; void p.saveSettings().catch(e => p.showError(e)); } }); });
     new Setting(containerEl).setName('Device name').addText(t => t.setValue(s.deviceName).onChange(v => { s.deviceName = v; void p.saveSettings().catch(e => p.showError(e)); }));
-    new Setting(containerEl).setName('Last sync').setDesc(p.lastSync);
     new Setting(containerEl).setName('Sharing').setHeading();
     for (const [path, share] of Object.entries(s.shares)) new Setting(containerEl).setName(path).setDesc(share.uri)
       .addButton(b => b.setButtonText('Copy link').onClick(() => { void navigator.clipboard.writeText(share.uri).catch(e => p.showError(e)); }))

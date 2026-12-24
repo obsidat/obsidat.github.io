@@ -11,6 +11,7 @@ import type { SyncState } from './state';
 import type { BaseCache, StateStore } from './store';
 
 export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'paused' | 'error' | 'signed-out' | 'disabled';
+export interface SyncProgress { phase: 'Scanning' | 'Syncing'; done: number; total: number }
 export interface SyncSettings {
   vault?: { skey: string };
   autoSync: boolean;
@@ -27,13 +28,17 @@ export interface SyncEngineDeps {
   codec: VaultCodec;
   store: StateStore;
   baseCache: BaseCache;
-  onStatus(status: SyncStatus, detail?: string): void;
+  onStatus(status: SyncStatus, detail?: string, progress?: SyncProgress): void;
   confirm(message: string): Promise<boolean>;
   registerEvent?(event: EventRef): void;
   registerInterval?(id: number): void;
 }
 type Reason = 'startup' | 'local-change' | 'poll' | 'manual';
 const MAX_BASE_BYTES = 1024 * 1024;
+const ACTION_LABELS: Record<Action['kind'], string> = {
+  upload: 'Uploading', download: 'Downloading', deleteLocal: 'Trashing', deleteRemote: 'Deleting remote',
+  conflict: 'Resolving', adopt: 'Checking', forget: 'Checking',
+};
 
 async function parallel<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
   let index = 0;
@@ -215,12 +220,15 @@ export class SyncEngine {
     const allLocal = new Map(files.map(file => [file.path, file]));
     const local = new Map<string, LocalFile>();
     const excluded = new Set<string>();
+    let scanned = 0;
     await parallel(files, 8, async file => {
+      scanned++;
       const { path } = file;
       const { mtime, size } = file.stat;
       if (!isSyncable(path, rules, size)) { excluded.add(path); return; }
       let cached = state.localCache[path];
       if (!cached || cached.mtime !== mtime || cached.size !== size) {
+        this.deps.onStatus('syncing', path, { phase: 'Scanning', done: scanned, total: files.length });
         const bytes = new Uint8Array(await vault.readBinary(file));
         if (file.path !== path || file.stat.mtime !== mtime || file.stat.size !== size) {
           excluded.add(path);
@@ -252,9 +260,11 @@ export class SyncEngine {
         return;
       }
     }
-    let failures = 0, wroteRemote = false;
+    let failures = 0, wroteRemote = false, done = 0;
     await parallel(actions, 4, async action => {
       if (this.stopped) return;
+      const detail = `${ACTION_LABELS[action.kind]} ${action.path}`;
+      this.deps.onStatus('syncing', detail, { phase: 'Syncing', done, total: actions.length });
       try {
         if (await this.execute(action, state, remote, local, remoteFiles)) wroteRemote = true;
       } catch (error) {
@@ -263,6 +273,7 @@ export class SyncEngine {
         failures++;
         console.warn(`ATProto sync: ${action.kind} ${action.path} failed`, error);
       }
+      this.deps.onStatus('syncing', detail, { phase: 'Syncing', done: ++done, total: actions.length });
     });
     if (wroteRemote) await this.pull(remote, state);
     this.backoff = 0;
