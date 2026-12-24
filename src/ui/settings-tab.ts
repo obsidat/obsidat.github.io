@@ -4,13 +4,18 @@ import { secretId } from '../settings';
 import { createVault, listVaults, type RemoteVaultInfo } from '../remote';
 import { toBase64 } from '../sync/bytes';
 import { generateVaultKey, unwrapVaultKey, wrapVaultKey, WrongPassphraseError } from '../sync/codec';
-import type { ConfigCategory } from '../sync/config-rules';
+import { NEEDS_ENCRYPTION, type ConfigCategory } from '../sync/config-rules';
 import { ConfirmModal, CreateVaultModal, PassphraseModal, PickVaultModal } from './connect';
 import { unshareFile } from '../share/share';
 
-const CONFIG_CATEGORIES: { id: ConfigCategory; name: string; desc: string }[] = [
+interface ConfigToggle { id: ConfigCategory; name: string; desc: string; warning?: string }
+const CONFIG_TOGGLES: ConfigToggle[] = [
   { id: 'core', name: 'App settings', desc: 'Editor and file settings, hotkeys, and core plugins with their settings.' },
   { id: 'appearance', name: 'Appearance', desc: 'Appearance settings, themes and CSS snippets.' },
+  { id: 'plugins', name: 'Community plugins', desc: 'Installed plugins and which of them are enabled.',
+    warning: 'Plugins installed on your other devices will also run on this one after a reload.' },
+  { id: 'pluginData', name: 'Community plugin settings', desc: 'Can include API keys, which every device joined to this vault receives.',
+    warning: 'Plugin settings can include API keys, which every device joined to this vault receives.' },
 ];
 
 export class SyncSettingsTab extends PluginSettingTab {
@@ -56,8 +61,9 @@ export class SyncSettingsTab extends PluginSettingTab {
     if (s.did && s.did !== did) await p.leaveVault();
     s.did = did; s.handle = handle.trim(); await p.saveSettings(); await p.startEngine();
   }
-  private async setConfigSync({ id, name }: typeof CONFIG_CATEGORIES[number], enabled: boolean): Promise<void> {
-    if (enabled && !await new ConfirmModal(this.app, `Sync “${name}” on this device? Where the vault already has a version of a file, it replaces the one on this device. Replaced files are backed up in the config-backup folder of this plugin. Everything else is uploaded.`).openResult()) return;
+  private async setConfigSync({ id, name, warning }: ConfigToggle, enabled: boolean): Promise<void> {
+    const message = `Sync “${name}” on this device? Where the vault already has a version of a file, it replaces the one on this device. Replaced files are backed up in the config-backup folder of this plugin. Everything else is uploaded.`;
+    if (enabled && !await new ConfirmModal(this.app, warning ? `${message} ${warning}` : message).openResult()) return;
     this.plugin.settings.configSync[id] = enabled;
     await this.plugin.saveSettings();
     if (enabled) this.plugin.engine?.joinConfig(id);
@@ -127,9 +133,14 @@ export class SyncSettingsTab extends PluginSettingTab {
     new Setting(containerEl).setName('Device name').addText(t => t.setValue(s.deviceName).onChange(v => { s.deviceName = v; void p.saveSettings().catch(e => p.showError(e)); }));
     if (s.vault) {
       new Setting(containerEl).setName('Obsidian settings').setHeading()
-        .setDesc('These choices apply to this device only. Workspace layout and community plugins are not synced.');
-      for (const category of CONFIG_CATEGORIES) new Setting(containerEl).setName(category.name).setDesc(category.desc)
-        .addToggle(t => t.setValue(s.configSync[category.id]).onChange(v => this.run(() => this.setConfigSync(category, v))));
+        .setDesc('These choices apply to this device only. Workspace layout and this plugin are never synced.');
+      for (const toggle of CONFIG_TOGGLES) {
+        const blocked = NEEDS_ENCRYPTION[toggle.id] && !s.vault.encrypted;
+        new Setting(containerEl).setName(toggle.name).setDesc(blocked ? `${toggle.desc} Requires an encrypted vault.` : toggle.desc)
+          .addToggle(t => t.setValue(s.configSync[toggle.id] && !blocked).setDisabled(blocked).onChange(v => this.run(() => this.setConfigSync(toggle, v))));
+      }
+      if (s.vault.encrypted) new Setting(containerEl).setName('Plugins not synced on this device').setDesc('One plugin folder name per line. Covers both the plugin and its settings.')
+        .addTextArea(t => t.setValue(s.excludedPlugins.join('\n')).onChange(v => { s.excludedPlugins = v.split('\n').map(x => x.trim()).filter(Boolean); void p.saveSettings().catch(e => p.showError(e)); }));
     }
     new Setting(containerEl).setName('Sharing').setHeading();
     for (const [path, share] of Object.entries(s.shares)) new Setting(containerEl).setName(path).setDesc(share.uri)

@@ -16,12 +16,14 @@ export interface Settings {
   deviceName: string;
   shares: Record<string, { rkey: string; uri: string }>;
   configSync: Record<ConfigCategory, boolean>;
+  /** Folder names of community plugins this device does not sync. */
+  excludedPlugins: string[];
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   autoSync: true, pollIntervalSec: 30, excludedFolders: [], maxFileSizeMB: 50,
   deviceId: '', deviceName: Platform.isMobile ? 'mobile' : 'desktop', shares: {},
-  configSync: { core: false, appearance: false },
+  configSync: { core: false, appearance: false, plugins: false, pluginData: false }, excludedPlugins: [],
 };
 
 export async function loadSettings(plugin: Plugin): Promise<Settings> {

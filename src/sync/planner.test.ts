@@ -7,7 +7,7 @@ describe('planSync', () => {
     [null, null, null, null], [null, null, 'a', 'forget'],
     ['a', null, null, 'upload'], ['a', null, 'a', 'deleteLocal'], ['b', null, 'a', 'upload'],
     [null, 'a', null, 'download'], [null, 'a', 'a', 'deleteRemote'], [null, 'b', 'a', 'download'],
-    ['a', 'a', null, 'adopt'], ['a', 'a', 'b', 'adopt'], ['a', 'b', null, 'conflict'],
+    ['a', 'a', 'a', null], ['a', 'a', null, 'adopt'], ['a', 'a', 'b', 'adopt'], ['a', 'b', null, 'conflict'],
     ['a', 'b', 'a', 'download'], ['a', 'b', 'b', 'upload'], ['a', 'b', 'c', 'conflict'],
   ])('plans local %s remote %s base %s as %s', (l, r, b, expected) => {
     const path = 'file';

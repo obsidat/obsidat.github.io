@@ -112,7 +112,7 @@ export default class AtprotoSyncPlugin extends Plugin {
   private promptReload(): void {
     this.reloadNotice?.hide();
     this.reloadNotice = new Notice(createFragment(el => {
-      el.createDiv({ text: 'Settings from another device were applied. Reload Obsidian to use them.' });
+      el.createDiv({ text: 'Settings or plugins from another device were applied. Reload Obsidian to use them.' });
       el.createEl('button', { text: 'Reload' }).addEventListener('click', () => { void this.reload().catch(error => this.showError(error)); });
     }), 0);
   }
@@ -147,6 +147,7 @@ export default class AtprotoSyncPlugin extends Plugin {
       getRemote: async () => new RemoteVault(await this.auth.getClient(did), did, vault.skey),
       codec: createCodec(key), store: this.store, baseCache: new BaseCache(this.app, this.manifest.dir!),
       config: new ConfigFiles(this.app, this.manifest.dir!), onConfigApplied: () => this.promptReload(),
+      configScope: { configDir: this.app.vault.configDir, pluginId: this.manifest.id, pluginFolder: this.manifest.dir!.split('/').pop()! },
       onStatus: (status, detail, progress) => { if (this.engine === engine) this.setStatus(status, detail, progress); },
       confirm: async message => (await new ConfirmModal(this.app, message).openResult()) === true,
     });

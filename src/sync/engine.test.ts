@@ -29,8 +29,9 @@ beforeEach(() => {
 });
 
 type ConfigFile = { text: string; mtime: number };
-async function setup(options: { state?: SyncState; local?: Record<string, string>; pull?: unknown; remoteCid?: string | null; maxMB?: number; config?: Record<string, ConfigFile>; configSync?: ConfigCategory[] } = {}) {
-  const codec = createCodec(null);
+async function setup(options: { state?: SyncState; local?: Record<string, string>; pull?: unknown; remoteCid?: string | null; maxMB?: number; config?: Record<string, ConfigFile>; configSync?: ConfigCategory[]; encrypted?: boolean; excludedPlugins?: string[] } = {}) {
+  // Contents stay readable: only the flag matters to the engine.
+  const codec = { ...createCodec(null), encrypted: !!options.encrypted };
   const state = options.state ?? emptyState('vault');
   const content = new Map(Object.entries(options.local ?? {}));
   const files = new Map<string, TFile>();
@@ -41,7 +42,7 @@ async function setup(options: { state?: SyncState; local?: Record<string, string
     return file ? { path, mtime: file.mtime, size: utf8(file.text).length } : null;
   };
   const config = {
-    scan: vi.fn(async () => [...configContent.keys()].map(path => configStat(path)!)),
+    scan: vi.fn(async (wants: (path: string) => boolean) => [...configContent.keys()].filter(wants).map(path => configStat(path)!)),
     stat: vi.fn(async (path: string) => configStat(path)),
     read: vi.fn(async (path: string) => utf8(configContent.get(path)!.text)),
     write: vi.fn(async (path: string, bytes: Uint8Array, mtime: number) => { configContent.set(path, { text: new TextDecoder().decode(bytes), mtime }); }),
@@ -57,7 +58,8 @@ async function setup(options: { state?: SyncState; local?: Record<string, string
     createBinary: vi.fn(), modifyBinary: vi.fn(), createFolder: vi.fn(), process: vi.fn(),
   };
   const app = { vault, fileManager: { trashFile: vi.fn() } } as unknown as App;
-  const settings: SyncSettings = { vault: { skey: 'vault' }, autoSync: true, pollIntervalSec: 300, excludedFolders: [], maxFileSizeMB: options.maxMB ?? 50, deviceId: 'device', deviceName: 'desktop', configSync: { core: !!options.configSync?.includes('core'), appearance: !!options.configSync?.includes('appearance') } };
+  const settings: SyncSettings = { vault: { skey: 'vault' }, autoSync: true, pollIntervalSec: 300, excludedFolders: [], maxFileSizeMB: options.maxMB ?? 50, deviceId: 'device', deviceName: 'desktop', excludedPlugins: options.excludedPlugins ?? [],
+    configSync: { core: false, appearance: false, plugins: false, pluginData: false, ...Object.fromEntries((options.configSync ?? []).map(category => [category, true])) } };
   const remote = {
     pull: vi.fn(async () => options.pull ?? { type: 'empty' }),
     downloadBlob: vi.fn(async () => utf8('old')),
@@ -71,7 +73,7 @@ async function setup(options: { state?: SyncState; local?: Record<string, string
   const cache = { get: vi.fn(), set: vi.fn(), delete: vi.fn() } as unknown as BaseCache;
   const statuses: string[] = [];
   const progress: SyncProgress[] = [];
-  const engine = new SyncEngine({ app, codec, getRemote: async () => remote, getSettings: () => settings, store, baseCache: cache, config, onConfigApplied, onStatus: (s, _detail, p) => { statuses.push(s); if (p) progress.push(p); }, confirm: async () => true });
+  const engine = new SyncEngine({ app, codec, getRemote: async () => remote, getSettings: () => settings, store, baseCache: cache, config, onConfigApplied, configScope: { configDir: '.obsidian', pluginId: 'atproto-sync', pluginFolder: 'dev-folder' }, onStatus: (s, _detail, p) => { statuses.push(s); if (p) progress.push(p); }, confirm: async () => true });
   engine.start();
   return { engine, state, remote, vault, app, store, statuses, progress, files, content, codec, config, configContent, onConfigApplied };
 }
@@ -95,9 +97,15 @@ describe('sync progress', () => {
     expect(env.statuses.at(-1)).toBe('idle');
   });
 
-  it('reports no progress when nothing changed', async () => {
-    const env = await setup();
+  it('neither reads files nor reports progress when nothing changed', async () => {
+    const hash = await sha256Hex(utf8('old'));
+    const state = emptyState('vault');
+    state.base['note.md'] = { rkey: 'key', hash };
+    state.localCache['note.md'] = { size: 3, mtime: 1, hash };
+    const pull = { type: 'snapshot', head: { rev: 'new', state: new Uint8Array([2]) }, records: [{ collection, rkey: 'key', cid: cid('cid'), record: { path: 'note.md' } }] };
+    const env = await setup({ state, local: { 'note.md': 'old' }, pull });
     await cycle(env);
+    expect(env.vault.readBinary).not.toHaveBeenCalled();
     expect(env.progress).toEqual([]);
   });
 });
@@ -214,12 +222,41 @@ describe('config sync', () => {
     expect(env.state.base[path]).toBeDefined();
   });
 
-  it('never writes community plugin files offered by the remote', async () => {
-    const env = await setup({ configSync: ['core', 'appearance'], pull: snapshot(1, '.obsidian/plugins/x/main.js') });
+  const all: ConfigCategory[] = ['core', 'appearance', 'plugins', 'pluginData'];
+
+  it.each(['plugins/x/main.js', 'plugins/x/data.json', 'community-plugins.json'])('never syncs %s in an unencrypted vault', async file => {
+    const env = await setup({ configSync: all, pull: snapshot(1, `.obsidian/${file}`), config: { '.obsidian/plugins/y/main.js': { text: 'y', mtime: 1 }, '.obsidian/plugins/y/manifest.json': { text: '{}', mtime: 1 } } });
     await cycle(env);
     expect(env.config.write).not.toHaveBeenCalled();
     expect(env.vault.createBinary).not.toHaveBeenCalled();
     expect(env.remote.deleteFile).not.toHaveBeenCalled();
+    expect(env.remote.putFile).not.toHaveBeenCalled();
+  });
+
+  it('installs plugins in an encrypted vault, except this plugin and excluded ones', async () => {
+    const pull = snapshot(1, '.obsidian/plugins/x/main.js');
+    for (const [i, folder] of ['Skipped', 'atproto-sync', 'DEV-folder'].entries()) {
+      pull.records.push({ collection, rkey: `key${i}`, cid: cid(`cid${i}`), record: { path: `.obsidian/plugins/${folder}/main.js`, mtime: 1 } });
+    }
+    const env = await setup({ encrypted: true, configSync: all, excludedPlugins: ['skipped'], pull });
+    await cycle(env);
+    expect([...env.configContent.keys()]).toEqual(['.obsidian/plugins/x/main.js']);
+    expect(env.remote.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('stays enabled when the plugin list from another device leaves it out', async () => {
+    const list = '.obsidian/community-plugins.json';
+    const rkey = await createCodec(null).rkeyFor(list);
+    const text = '["other"]';
+    const pull = snapshot(1, list);
+    pull.records[0].rkey = rkey;
+    const env = await setup({ encrypted: true, configSync: all, pull, remoteCid: 'cid' });
+    vi.mocked(env.remote.downloadBlob).mockResolvedValue(utf8(text));
+    vi.mocked(env.remote.toRemoteFile).mockResolvedValue({ rkey, cid: 'cid', blobCid: 'blob', path: list, hash: await sha256Hex(utf8(text)), size: text.length, mtime: 1 });
+    await cycle(env);
+    expect(JSON.parse(env.configContent.get(list)!.text)).toEqual(['other', 'atproto-sync']);
+    // The corrected list is sent back, so devices agree again.
+    expect(env.remote.putFile).toHaveBeenCalledWith(rkey, expect.objectContaining({ path: list }));
   });
 
   it('holds the reload prompt while a config file is still failing', async () => {

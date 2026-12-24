@@ -1,11 +1,13 @@
 import { TFile, type App } from 'obsidian';
-import { configCategory } from './config-rules';
 
 export interface LocalStat { path: string; mtime: number; size: number }
 
 export interface LocalFiles {
-  /** Must throw rather than return a partial list: a missing file is treated as deleted. */
-  scan(): Promise<LocalStat[]>;
+  /**
+   * List local files; those not wanted may be left out.
+   * Must throw rather than return a partial list: a missing file is treated as deleted.
+   */
+  scan(wants: (path: string) => boolean): Promise<LocalStat[]>;
   stat(path: string): Promise<LocalStat | null>;
   read(path: string): Promise<Uint8Array>;
   /** Creates the file and its parent folders if needed. */
@@ -59,7 +61,7 @@ export class VaultFiles implements LocalFiles {
 
 const BACKUPS_KEPT = 10;
 
-/** Allowlisted files in the config folder. The vault API does not cover them, so this uses the adapter. */
+/** Files in the config folder. The vault API does not cover them, so this uses the adapter. */
 export class ConfigFiles implements LocalFiles {
   private readonly backupRoot: string;
   private batch = '';
@@ -67,7 +69,7 @@ export class ConfigFiles implements LocalFiles {
 
   constructor(private readonly app: App, pluginDir: string) { this.backupRoot = `${pluginDir}/config-backup`; }
 
-  async scan(): Promise<LocalStat[]> {
+  async scan(wants: (path: string) => boolean): Promise<LocalStat[]> {
     const { adapter, configDir } = this.app.vault;
     this.batch = new Date().toISOString().replace(/[:.]/g, '-');
     this.pruned = false;
@@ -79,7 +81,12 @@ export class ConfigFiles implements LocalFiles {
     if (root.folders.includes(`${configDir}/themes`)) {
       for (const theme of (await adapter.list(`${configDir}/themes`)).folders) paths.push(`${theme}/manifest.json`, `${theme}/theme.css`);
     }
-    const stats = await Promise.all(paths.filter(path => configCategory(path, configDir)).map(path => this.stat(path)));
+    if (root.folders.includes(`${configDir}/plugins`)) {
+      for (const plugin of (await adapter.list(`${configDir}/plugins`)).folders) {
+        paths.push(`${plugin}/manifest.json`, `${plugin}/main.js`, `${plugin}/styles.css`, `${plugin}/data.json`);
+      }
+    }
+    const stats = await Promise.all(paths.filter(wants).map(path => this.stat(path)));
     return stats.filter(stat => stat !== null);
   }
 
@@ -103,7 +110,7 @@ export class ConfigFiles implements LocalFiles {
     await this.backup(path);
     await adapter.remove(path);
     const dir = parentOf(path);
-    if (!dir.startsWith(`${configDir}/themes/`)) return;
+    if (!dir.startsWith(`${configDir}/themes/`) && !dir.startsWith(`${configDir}/plugins/`)) return;
     const { files, folders } = await adapter.list(dir);
     if (!files.length && !folders.length) await adapter.rmdir(dir, false);
   }

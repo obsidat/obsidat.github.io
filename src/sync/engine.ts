@@ -4,7 +4,8 @@ import { io } from '../lexicons/index.js';
 import { classifyError, InvalidRemoteFileError, isValidMeta, parseCid, type RemoteVault } from '../remote';
 import { fromBase64, fromUtf8, sha256Hex, toBase64, utf8 } from './bytes';
 import type { VaultCodec } from './codec';
-import { configCategory, isConfigPath, type ConfigCategory } from './config-rules';
+import { keepPluginEnabled, planConfig } from './config-plan';
+import { configCategory, isConfigPath, NEEDS_ENCRYPTION, pluginOf, type ConfigCategory, type ConfigScope } from './config-rules';
 import { VaultFiles, type LocalFiles } from './files';
 import { conflictCopyPath, isMergeable, mergeText } from './merge';
 import { planSync, type Action, type BaseEntry, type LocalFile, type RemoteFile } from './planner';
@@ -23,6 +24,7 @@ export interface SyncSettings {
   deviceId: string;
   deviceName: string;
   configSync: Record<ConfigCategory, boolean>;
+  excludedPlugins: string[];
 }
 export interface SyncEngineDeps {
   app: App;
@@ -32,6 +34,7 @@ export interface SyncEngineDeps {
   store: StateStore;
   baseCache: BaseCache;
   config: LocalFiles;
+  configScope: ConfigScope;
   /** Config files were replaced or removed; Obsidian may need a reload to pick them up. */
   onConfigApplied(): void;
   onStatus(status: SyncStatus, detail?: string, progress?: SyncProgress): void;
@@ -162,8 +165,17 @@ export class SyncEngine {
 
   private accepts(path: string, size: number): boolean {
     const rules = this.rules();
-    const category = configCategory(path, this.deps.app.vault.configDir);
-    return category ? size <= rules.maxFileBytes && this.deps.getSettings().configSync[category] : isSyncable(path, rules, size) && isPortable(path);
+    if (this.isConfig(path)) return size <= rules.maxFileBytes && this.syncsConfig(path);
+    return isSyncable(path, rules, size) && isPortable(path);
+  }
+
+  /** Whether this device syncs a config file, in either direction. */
+  private syncsConfig(path: string): boolean {
+    const { configSync, excludedPlugins } = this.deps.getSettings();
+    const category = configCategory(path, this.deps.configScope);
+    if (!category || !configSync[category] || (NEEDS_ENCRYPTION[category] && !this.deps.codec.encrypted)) return false;
+    const plugin = pluginOf(path, this.deps.configScope)?.toLowerCase();
+    return !plugin || !excludedPlugins.some(id => id.toLowerCase() === plugin);
   }
 
   private reportNames(paths: string[]): void {
@@ -175,18 +187,18 @@ export class SyncEngine {
       'File and folder names cannot contain \\ : * ? " < > | or end with a dot or space.', 15000);
   }
 
-  private isConfig(path: string): boolean { return isConfigPath(path, this.deps.app.vault.configDir); }
+  private isConfig(path: string): boolean { return isConfigPath(path, this.deps.configScope); }
   private filesFor(path: string): LocalFiles { return this.isConfig(path) ? this.deps.config : this.notes; }
 
   /**
-   * Forget what this device last synced for config categories it does not sync (hidden paths are always config).
+   * Forget what this device last synced for config files it no longer syncs (hidden paths are always config).
    * Otherwise files removed while a category was off would be deleted everywhere once it is on again.
    */
   private dropConfigBases(state: SyncState): void {
     for (const path of Object.keys(state.base)) {
       if (!path.startsWith('.')) continue;
-      const category = configCategory(path, this.deps.app.vault.configDir);
-      if (!category || !this.deps.getSettings().configSync[category] || this.rejoining.has(category)) delete state.base[path];
+      const category = configCategory(path, this.deps.configScope);
+      if (!category || !this.syncsConfig(path) || this.rejoining.has(category)) delete state.base[path];
     }
     this.rejoining.clear();
   }
@@ -262,8 +274,8 @@ export class SyncEngine {
     this.dropConfigBases(state);
     const remote = await this.deps.getRemote();
     await this.pull(remote, state);
-    const files = await this.notes.scan();
-    if (Object.values(settings.configSync).some(Boolean)) files.push(...await this.deps.config.scan());
+    const files = await this.notes.scan(() => true);
+    if (Object.values(settings.configSync).some(Boolean)) files.push(...await this.deps.config.scan(path => this.syncsConfig(path)));
     const allLocal = new Map(files.map(file => [file.path, file]));
     const local = new Map<string, LocalFile>();
     const excluded = new Set<string>();
@@ -300,7 +312,8 @@ export class SyncEngine {
       const knownSize = allLocal.get(path)?.size ?? state.mirror[entry.rkey]?.size ?? state.localCache[path]?.size;
       if (knownSize !== undefined && this.accepts(path, knownSize) && !excluded.has(path)) base.set(path, entry);
     }
-    const actions = planSync({ local: new Map([...local].filter(([p]) => !excluded.has(p))), remote: remoteFiles, base });
+    const sides = { local: new Map([...local].filter(([p]) => !excluded.has(p))), remote: remoteFiles, base };
+    const actions = planConfig(planSync(sides), sides, this.deps.configScope, Date.now());
     const threshold = Math.max(10, Math.floor(0.2 * Object.keys(state.base).length));
     for (const [kind, message] of [['deleteLocal', 'Remote vault wants to trash'], ['deleteRemote', 'Local changes delete']] as const) {
       const count = actions.filter(action => action.kind === kind).length;
@@ -425,18 +438,14 @@ export class SyncEngine {
       return true;
     }
     if (!r) return false;
-    // Config conflicts: a device syncing a file for the first time takes the remote version, so that
-    // the defaults of a new install cannot replace real settings. After that the newest version wins.
-    if (config && action.kind === 'conflict' && b && l && l.mtime >= r.mtime) {
-      state.base[path] = { rkey: r.rkey, hash: r.hash };
-      this.rerun = true;
-      return false;
-    }
     const bytes = await this.remoteBytes(remote, r);
-    if (action.kind === 'download' || config) {
-      if (!await this.writeLocal(path, bytes, r.mtime, l)) return false;
+    if (action.kind === 'download') {
+      const { configDir, pluginId } = this.deps.configScope;
+      const content = path === `${configDir}/community-plugins.json` ? keepPluginEnabled(bytes, pluginId) : bytes;
+      if (!await this.writeLocal(path, content, r.mtime, l)) return false;
       const stat = await files.stat(path);
-      if (stat) state.localCache[path] = { mtime: stat.mtime, size: stat.size, hash: r.hash };
+      if (stat && content === bytes) state.localCache[path] = { mtime: stat.mtime, size: stat.size, hash: r.hash };
+      else { delete state.localCache[path]; this.rerun = true; }
       state.base[path] = { rkey: r.rkey, hash: r.hash };
       await this.cacheBase(r, r.rkey, bytes);
       return false;

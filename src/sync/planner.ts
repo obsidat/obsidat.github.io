@@ -20,7 +20,7 @@ export function planSync(i: { local: Map<string, LocalFile>; remote: Map<string,
     else if (l && !r) kind = b && l.hash === b.hash ? 'deleteLocal' : 'upload';
     else if (!l && r) kind = b && r.hash === b.hash ? 'deleteRemote' : 'download';
     else if (l && r) {
-      if (l.hash === r.hash) kind = 'adopt';
+      if (l.hash === r.hash) { if (b?.hash !== l.hash) kind = 'adopt'; }
       else if (!b) kind = 'conflict';
       else if (l.hash === b.hash) kind = 'download';
       else if (r.hash === b.hash) kind = 'upload';

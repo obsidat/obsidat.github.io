@@ -38,33 +38,38 @@ function setup(initial: Record<string, string>) {
     },
   };
   const config = new ConfigFiles({ vault: { adapter, configDir: '.obsidian' } } as unknown as App, PLUGIN);
+  const all = () => true;
   const backups = () => [...files].filter(([path]) => path.startsWith(BACKUPS)).map(([path, text]) => [path.split('/').slice(5).join('/'), text]);
-  return { config, files, folders, adapter, backups };
+  return { config, files, folders, adapter, backups, all };
 }
 
 describe('ConfigFiles', () => {
-  it('lists only syncable files, with integer times', async () => {
-    const { config } = setup({
+  it('lists the wanted files, with integer times and without entering other folders', async () => {
+    const { config, adapter } = setup({
       '.obsidian/app.json': '{}', '.obsidian/workspace.json': '{}', '.obsidian/snippets/a.css': 'a',
       '.obsidian/themes/Nord/theme.css': 'b', '.obsidian/themes/Nord/README.md': 'c',
+      '.obsidian/plugins/x/main.js': 'd', '.obsidian/plugins/x/data.json': 'e', '.obsidian/plugins/x/node_modules/y/main.js': 'f',
     });
-    const found = await config.scan();
-    expect(found.map(file => file.path).sort()).toEqual(['.obsidian/app.json', '.obsidian/snippets/a.css', '.obsidian/themes/Nord/theme.css']);
+    const found = await config.scan(path => path !== '.obsidian/workspace.json' && !path.startsWith(PLUGIN));
+    expect(found.map(file => file.path).sort()).toEqual([
+      '.obsidian/app.json', '.obsidian/plugins/x/data.json', '.obsidian/plugins/x/main.js', '.obsidian/snippets/a.css', '.obsidian/themes/Nord/theme.css',
+    ]);
     expect(found.every(file => Number.isInteger(file.mtime))).toBe(true);
+    expect(adapter.list.mock.calls.flat()).not.toContain('.obsidian/plugins/x');
   });
 
   it('fails instead of returning a partial list', async () => {
-    const { config, adapter } = setup({ '.obsidian/app.json': '{}', '.obsidian/snippets/a.css': 'a' });
+    const { config, adapter, all } = setup({ '.obsidian/app.json': '{}', '.obsidian/snippets/a.css': 'a' });
     const list = adapter.list.getMockImplementation()!;
     adapter.list.mockImplementation(async dir => { if (dir.endsWith('/snippets')) throw new Error('EACCES'); return list(dir); });
-    await expect(config.scan()).rejects.toThrow('EACCES');
+    await expect(config.scan(all)).rejects.toThrow('EACCES');
     adapter.list.mockResolvedValue({ files: [], folders: [] });
-    await expect(config.scan()).rejects.toThrow('Could not list .obsidian');
+    await expect(config.scan(all)).rejects.toThrow('Could not list .obsidian');
   });
 
   it('backs up a file before replacing it', async () => {
-    const { config, files, adapter, backups } = setup({ '.obsidian/app.json': 'mine' });
-    await config.scan();
+    const { config, files, adapter, backups, all } = setup({ '.obsidian/app.json': 'mine' });
+    await config.scan(all);
     adapter.writeBinary.mockRejectedValueOnce(new Error('disk full'));
     await expect(config.write('.obsidian/app.json', utf8('theirs'), 1)).rejects.toThrow('disk full');
     expect(backups()).toEqual([['app.json', 'mine']]);
@@ -73,16 +78,16 @@ describe('ConfigFiles', () => {
   });
 
   it('creates missing folders and makes no backup for a new file', async () => {
-    const { config, files, backups } = setup({});
-    await config.scan();
+    const { config, files, backups, all } = setup({});
+    await config.scan(all);
     await config.write('.obsidian/themes/Nord/theme.css', utf8('css'), 1);
     expect(files.get('.obsidian/themes/Nord/theme.css')).toBe('css');
     expect(backups()).toEqual([]);
   });
 
   it('removes a theme folder only once it is empty', async () => {
-    const { config, folders, backups } = setup({ '.obsidian/themes/Nord/theme.css': 'css', '.obsidian/themes/Nord/manifest.json': '{}' });
-    await config.scan();
+    const { config, folders, backups, all } = setup({ '.obsidian/themes/Nord/theme.css': 'css', '.obsidian/themes/Nord/manifest.json': '{}' });
+    await config.scan(all);
     await config.remove('.obsidian/themes/Nord/theme.css');
     expect(folders.has('.obsidian/themes/Nord')).toBe(true);
     await config.remove('.obsidian/themes/Nord/manifest.json');
@@ -91,10 +96,18 @@ describe('ConfigFiles', () => {
     expect(backups()).toEqual([['themes/Nord/theme.css', 'css'], ['themes/Nord/manifest.json', '{}']]);
   });
 
+  it('keeps a plugin folder that still holds its settings', async () => {
+    const { config, files, folders, all } = setup({ '.obsidian/plugins/x/main.js': 'js', '.obsidian/plugins/x/data.json': '{}' });
+    await config.scan(all);
+    await config.remove('.obsidian/plugins/x/main.js');
+    expect(folders.has('.obsidian/plugins/x')).toBe(true);
+    expect(files.has('.obsidian/plugins/x/data.json')).toBe(true);
+  });
+
   it('keeps the 10 newest backups', async () => {
     const old = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`${BACKUPS}/2020-01-${String(i + 1).padStart(2, '0')}/app.json`, 'x']));
-    const { config, folders } = setup({ '.obsidian/app.json': 'mine', ...old });
-    await config.scan();
+    const { config, folders, all } = setup({ '.obsidian/app.json': 'mine', ...old });
+    await config.scan(all);
     await config.write('.obsidian/app.json', utf8('theirs'), 1);
     const kept = [...folders].filter(path => path.startsWith(`${BACKUPS}/`)).sort();
     expect(kept).toHaveLength(10);
