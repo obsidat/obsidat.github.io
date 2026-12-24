@@ -1,11 +1,12 @@
-import { Notice, Platform, Plugin } from 'obsidian';
+import { Notice, Platform, Plugin, TextFileView } from 'obsidian';
 import { AtprotoAuth } from './auth';
 import { PROTOCOL_ACTION } from './constants';
 import { deleteVault, RemoteVault } from './remote';
-import { loadSettings, secretId, type Settings } from './settings';
+import { DEFAULT_SETTINGS, loadSettings, secretId, type Settings } from './settings';
 import { fromBase64 } from './sync/bytes';
 import { createCodec } from './sync/codec';
 import { SyncEngine, type SyncProgress, type SyncStatus } from './sync/engine';
+import { ConfigFiles } from './sync/files';
 import { BaseCache, StateStore } from './sync/store';
 import { ConfirmModal } from './ui/connect';
 import { SyncSettingsTab } from './ui/settings-tab';
@@ -33,6 +34,7 @@ export default class AtprotoSyncPlugin extends Plugin {
   lastSync = 'Never';
   private statusBar?: HTMLElement;
   private progressNotice?: Notice;
+  private reloadNotice?: Notice;
   private generation = 0;
 
   async onload(): Promise<void> {
@@ -107,6 +109,20 @@ export default class AtprotoSyncPlugin extends Plugin {
     this.progressNotice?.hide();
     this.progressNotice = undefined;
   }
+  private promptReload(): void {
+    this.reloadNotice?.hide();
+    this.reloadNotice = new Notice(createFragment(el => {
+      el.createDiv({ text: 'Settings from another device were applied. Reload Obsidian to use them.' });
+      el.createEl('button', { text: 'Reload' }).addEventListener('click', () => { void this.reload().catch(error => this.showError(error)); });
+    }), 0);
+  }
+  private async reload(): Promise<void> {
+    const saves: Promise<void>[] = [];
+    this.app.workspace.iterateAllLeaves(leaf => { if (leaf.view instanceof TextFileView) saves.push(leaf.view.save()); });
+    await Promise.all(saves);
+    await this.stopEngine();
+    window.location.reload();
+  }
   async stopEngine(): Promise<void> {
     this.generation++;
     const engine = this.engine; this.engine = undefined;
@@ -130,6 +146,7 @@ export default class AtprotoSyncPlugin extends Plugin {
       app: this.app, getSettings: () => this.settings,
       getRemote: async () => new RemoteVault(await this.auth.getClient(did), did, vault.skey),
       codec: createCodec(key), store: this.store, baseCache: new BaseCache(this.app, this.manifest.dir!),
+      config: new ConfigFiles(this.app, this.manifest.dir!), onConfigApplied: () => this.promptReload(),
       onStatus: (status, detail, progress) => { if (this.engine === engine) this.setStatus(status, detail, progress); },
       confirm: async message => (await new ConfirmModal(this.app, message).openResult()) === true,
     });
@@ -142,6 +159,8 @@ export default class AtprotoSyncPlugin extends Plugin {
     await this.store.clear();
     if (vault?.encrypted) this.app.secretStorage.setSecret(secretId(vault.skey), '');
     this.settings.vault = undefined;
+    // Another vault must not replace this device's settings without asking again.
+    this.settings.configSync = { ...DEFAULT_SETTINGS.configSync };
     await this.saveSettings();
     this.setStatus('disabled');
   }
@@ -156,6 +175,7 @@ export default class AtprotoSyncPlugin extends Plugin {
     new Notice('Remote vault deleted');
   }
   onunload(): void {
+    this.reloadNotice?.hide();
     void this.stopEngine().then(() => this.auth.dispose()).catch(error => console.error('ATProto Sync shutdown', error));
   }
 }

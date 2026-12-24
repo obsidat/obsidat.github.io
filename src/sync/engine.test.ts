@@ -5,6 +5,8 @@ import { createCodec } from './codec';
 import { sha256Hex, utf8 } from './bytes';
 import { emptyState, type SyncState } from './state';
 import type { BaseCache, StateStore } from './store';
+import type { LocalFiles } from './files';
+import type { ConfigCategory } from './config-rules';
 import { SyncEngine, type SyncProgress, type SyncSettings } from './engine';
 import { io } from '../lexicons/index.js';
 
@@ -26,13 +28,28 @@ beforeEach(() => {
   vi.stubGlobal('document', { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() });
 });
 
-async function setup(options: { state?: SyncState; local?: Record<string, string>; pull?: unknown; remoteCid?: string | null; maxMB?: number } = {}) {
+type ConfigFile = { text: string; mtime: number };
+async function setup(options: { state?: SyncState; local?: Record<string, string>; pull?: unknown; remoteCid?: string | null; maxMB?: number; config?: Record<string, ConfigFile>; configSync?: ConfigCategory[] } = {}) {
   const codec = createCodec(null);
   const state = options.state ?? emptyState('vault');
   const content = new Map(Object.entries(options.local ?? {}));
   const files = new Map<string, TFile>();
   for (const [path, text] of content) files.set(path, new (TFile as unknown as new (path: string, text: string) => TFile)(path, text));
+  const configContent = new Map(Object.entries(options.config ?? {}));
+  const configStat = (path: string) => {
+    const file = configContent.get(path);
+    return file ? { path, mtime: file.mtime, size: utf8(file.text).length } : null;
+  };
+  const config = {
+    scan: vi.fn(async () => [...configContent.keys()].map(path => configStat(path)!)),
+    stat: vi.fn(async (path: string) => configStat(path)),
+    read: vi.fn(async (path: string) => utf8(configContent.get(path)!.text)),
+    write: vi.fn(async (path: string, bytes: Uint8Array, mtime: number) => { configContent.set(path, { text: new TextDecoder().decode(bytes), mtime }); }),
+    remove: vi.fn(async (path: string) => { configContent.delete(path); }),
+  } satisfies LocalFiles;
+  const onConfigApplied = vi.fn();
   const vault = {
+    configDir: '.obsidian',
     getFiles: () => [...files.values()],
     getAbstractFileByPath: (path: string) => files.get(path) ?? null,
     readBinary: vi.fn(async (file: TFile) => utf8(content.get(file.path)!).buffer),
@@ -40,12 +57,13 @@ async function setup(options: { state?: SyncState; local?: Record<string, string
     createBinary: vi.fn(), modifyBinary: vi.fn(), createFolder: vi.fn(), process: vi.fn(),
   };
   const app = { vault, fileManager: { trashFile: vi.fn() } } as unknown as App;
-  const settings: SyncSettings = { vault: { skey: 'vault' }, autoSync: true, pollIntervalSec: 300, excludedFolders: [], maxFileSizeMB: options.maxMB ?? 50, deviceId: 'device', deviceName: 'desktop' };
+  const settings: SyncSettings = { vault: { skey: 'vault' }, autoSync: true, pollIntervalSec: 300, excludedFolders: [], maxFileSizeMB: options.maxMB ?? 50, deviceId: 'device', deviceName: 'desktop', configSync: { core: !!options.configSync?.includes('core'), appearance: !!options.configSync?.includes('appearance') } };
   const remote = {
     pull: vi.fn(async () => options.pull ?? { type: 'empty' }),
-    toRemoteFile: vi.fn(async (rkey: string, recordCid: string, record: { path: string; invalid?: boolean; size?: number }) => {
+    downloadBlob: vi.fn(async () => utf8('old')),
+    toRemoteFile: vi.fn(async (rkey: string, recordCid: string, record: { path: string; invalid?: boolean; size?: number; mtime?: number }) => {
       if (record.invalid) throw new Error('invalid remote file');
-      return { rkey, cid: recordCid, blobCid: 'blob', path: record.path, hash: await sha256Hex(utf8('old')), size: record.size ?? 3, mtime: 1 };
+      return { rkey, cid: recordCid, blobCid: 'blob', path: record.path, hash: await sha256Hex(utf8('old')), size: record.size ?? 3, mtime: record.mtime ?? 1 };
     }),
     getFileCid: vi.fn(async () => options.remoteCid ?? null), deleteFile: vi.fn(), uploadBlob: vi.fn(), putFile: vi.fn(),
   } as unknown as RemoteVault;
@@ -53,9 +71,9 @@ async function setup(options: { state?: SyncState; local?: Record<string, string
   const cache = { get: vi.fn(), set: vi.fn(), delete: vi.fn() } as unknown as BaseCache;
   const statuses: string[] = [];
   const progress: SyncProgress[] = [];
-  const engine = new SyncEngine({ app, codec, getRemote: async () => remote, getSettings: () => settings, store, baseCache: cache, onStatus: (s, _detail, p) => { statuses.push(s); if (p) progress.push(p); }, confirm: async () => true });
+  const engine = new SyncEngine({ app, codec, getRemote: async () => remote, getSettings: () => settings, store, baseCache: cache, config, onConfigApplied, onStatus: (s, _detail, p) => { statuses.push(s); if (p) progress.push(p); }, confirm: async () => true });
   engine.start();
-  return { engine, state, remote, vault, app, store, statuses, progress, files, content, codec };
+  return { engine, state, remote, vault, app, store, statuses, progress, files, content, codec, config, configContent, onConfigApplied };
 }
 
 async function cycle(env: { engine: SyncEngine; statuses: string[]; store: StateStore }) {
@@ -81,6 +99,98 @@ describe('sync progress', () => {
     const env = await setup();
     await cycle(env);
     expect(env.progress).toEqual([]);
+  });
+});
+
+describe('config sync', () => {
+  const path = '.obsidian/app.json';
+  // The remote text is always 'old'.
+  const snapshot = (mtime: number, remotePath = path) => ({
+    type: 'snapshot', head: { rev: 'new', state: new Uint8Array([2]) },
+    records: [{ collection, rkey: 'key', cid: cid('cid'), record: { path: remotePath, mtime } }],
+  });
+  const withBase = async (text: string) => {
+    const state = emptyState('vault');
+    state.base[path] = { rkey: 'key', hash: await sha256Hex(utf8(text)) };
+    return state;
+  };
+
+  it('takes the remote version on first sync even when the local file is newer', async () => {
+    const env = await setup({ config: { [path]: { text: 'fresh defaults', mtime: 99 } }, configSync: ['core'], pull: snapshot(1) });
+    await cycle(env);
+    expect(env.configContent.get(path)?.text).toBe('old');
+    expect(env.remote.putFile).not.toHaveBeenCalled();
+    expect(env.onConfigApplied).toHaveBeenCalledOnce();
+  });
+
+  it('keeps and uploads the newer local version once a base exists', async () => {
+    const rkey = await createCodec(null).rkeyFor(path);
+    const pull = snapshot(1);
+    pull.records[0].rkey = rkey;
+    const env = await setup({ state: await withBase('original'), config: { [path]: { text: 'local', mtime: 99 } }, configSync: ['core'], pull, remoteCid: 'cid' });
+    await cycle(env);
+    expect(env.remote.putFile).toHaveBeenCalledWith(rkey, expect.objectContaining({ path, hash: await sha256Hex(utf8('local')) }));
+    expect(env.configContent.get(path)?.text).toBe('local');
+    expect(env.config.write).not.toHaveBeenCalled();
+    expect(env.vault.createBinary).not.toHaveBeenCalled();
+  });
+
+  it('takes the newer remote version once a base exists', async () => {
+    const env = await setup({ state: await withBase('original'), config: { [path]: { text: 'local', mtime: 1 } }, configSync: ['core'], pull: snapshot(99) });
+    await cycle(env);
+    expect(env.configContent.get(path)?.text).toBe('old');
+  });
+
+  it('ignores remote and local config files while the category is off', async () => {
+    const env = await setup({ config: { [path]: { text: 'local', mtime: 1 } }, configSync: ['appearance'], pull: snapshot(99) });
+    await cycle(env);
+    expect(env.configContent.get(path)?.text).toBe('local');
+    expect(env.remote.putFile).not.toHaveBeenCalled();
+    expect(env.remote.deleteFile).not.toHaveBeenCalled();
+    expect(env.onConfigApplied).not.toHaveBeenCalled();
+  });
+
+  it('forgets the base of a category that is off', async () => {
+    const env = await setup({ state: await withBase('old'), pull: snapshot(1) });
+    await cycle(env);
+    expect(env.state.base).toEqual({});
+    expect(env.config.scan).not.toHaveBeenCalled();
+  });
+
+  it('restores a file removed while the category was off instead of deleting it remotely', async () => {
+    const env = await setup({ state: await withBase('old'), configSync: ['core'], pull: snapshot(1), remoteCid: 'cid' });
+    env.engine.joinConfig('core');
+    await vi.waitFor(() => expect(env.statuses).toContain('idle'));
+    env.engine.stop();
+    expect(env.configContent.get(path)?.text).toBe('old');
+    expect(env.remote.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('deletes nothing when the config folder cannot be read', async () => {
+    const env = await setup({ state: await withBase('old'), configSync: ['core'], pull: snapshot(1), remoteCid: 'cid' });
+    env.config.scan.mockRejectedValue(new Error('Could not list .obsidian'));
+    await cycle(env);
+    expect(env.statuses).toContain('error');
+    expect(env.remote.deleteFile).not.toHaveBeenCalled();
+    expect(env.state.base[path]).toBeDefined();
+  });
+
+  it('never writes community plugin files offered by the remote', async () => {
+    const env = await setup({ configSync: ['core', 'appearance'], pull: snapshot(1, '.obsidian/plugins/x/main.js') });
+    await cycle(env);
+    expect(env.config.write).not.toHaveBeenCalled();
+    expect(env.vault.createBinary).not.toHaveBeenCalled();
+    expect(env.remote.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('holds the reload prompt while a config file is still failing', async () => {
+    const pull = snapshot(1);
+    pull.records.push({ collection, rkey: 'two', cid: cid('two'), record: { path: '.obsidian/hotkeys.json', mtime: 1 } });
+    const env = await setup({ configSync: ['core'], pull });
+    vi.mocked(env.remote.downloadBlob).mockRejectedValueOnce(new Error('download failed'));
+    await cycle(env);
+    expect(env.config.write).toHaveBeenCalledOnce();
+    expect(env.onConfigApplied).not.toHaveBeenCalled();
   });
 });
 

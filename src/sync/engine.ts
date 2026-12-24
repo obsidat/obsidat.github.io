@@ -4,6 +4,8 @@ import { io } from '../lexicons/index.js';
 import { classifyError, InvalidRemoteFileError, parseCid, type RemoteVault } from '../remote';
 import { fromBase64, fromUtf8, sha256Hex, toBase64, utf8 } from './bytes';
 import type { VaultCodec } from './codec';
+import { configCategory, isConfigPath, type ConfigCategory } from './config-rules';
+import { VaultFiles, type LocalFiles } from './files';
 import { conflictCopyPath, isMergeable, mergeText } from './merge';
 import { planSync, type Action, type BaseEntry, type LocalFile, type RemoteFile } from './planner';
 import { isSyncable } from './rules';
@@ -20,6 +22,7 @@ export interface SyncSettings {
   maxFileSizeMB: number;
   deviceId: string;
   deviceName: string;
+  configSync: Record<ConfigCategory, boolean>;
 }
 export interface SyncEngineDeps {
   app: App;
@@ -28,6 +31,9 @@ export interface SyncEngineDeps {
   codec: VaultCodec;
   store: StateStore;
   baseCache: BaseCache;
+  config: LocalFiles;
+  /** Config files were replaced or removed; Obsidian may need a reload to pick them up. */
+  onConfigApplied(): void;
   onStatus(status: SyncStatus, detail?: string, progress?: SyncProgress): void;
   confirm(message: string): Promise<boolean>;
   registerEvent?(event: EventRef): void;
@@ -66,9 +72,12 @@ export class SyncEngine {
   private timer?: number;
   private backoff = 0;
   private events: EventRef[] = [];
+  private readonly notes: LocalFiles;
+  private readonly rejoining = new Set<ConfigCategory>();
+  private configApplied = false;
   private readonly visibility = () => { if (!document.hidden) this.requestSync('poll'); };
 
-  constructor(private readonly deps: SyncEngineDeps) {}
+  constructor(private readonly deps: SyncEngineDeps) { this.notes = new VaultFiles(deps.app); }
 
   start(): void {
     if (!this.stopped) return;
@@ -134,6 +143,12 @@ export class SyncEngine {
     this.schedule();
   }
 
+  /** Sync a newly enabled category as if this device had never synced it: the remote version wins. */
+  joinConfig(category: ConfigCategory): void {
+    this.rejoining.add(category);
+    this.requestSync('manual');
+  }
+
   private schedule(): void {
     if (this.running) { this.rerun = true; return; }
     this.active = this.run();
@@ -142,6 +157,28 @@ export class SyncEngine {
   private rules() {
     const settings = this.deps.getSettings();
     return { excludedFolders: settings.excludedFolders, maxFileBytes: settings.maxFileSizeMB * 1024 * 1024 };
+  }
+
+  private accepts(path: string, size: number): boolean {
+    const rules = this.rules();
+    const category = configCategory(path, this.deps.app.vault.configDir);
+    return category ? size <= rules.maxFileBytes && this.deps.getSettings().configSync[category] : isSyncable(path, rules, size);
+  }
+
+  private isConfig(path: string): boolean { return isConfigPath(path, this.deps.app.vault.configDir); }
+  private filesFor(path: string): LocalFiles { return this.isConfig(path) ? this.deps.config : this.notes; }
+
+  /**
+   * Forget what this device last synced for config categories it does not sync (hidden paths are always config).
+   * Otherwise files removed while a category was off would be deleted everywhere once it is on again.
+   */
+  private dropConfigBases(state: SyncState): void {
+    for (const path of Object.keys(state.base)) {
+      if (!path.startsWith('.')) continue;
+      const category = configCategory(path, this.deps.app.vault.configDir);
+      if (!category || !this.deps.getSettings().configSync[category] || this.rejoining.has(category)) delete state.base[path];
+    }
+    this.rejoining.clear();
   }
 
   private async run(): Promise<void> {
@@ -212,25 +249,26 @@ export class SyncEngine {
       this.state.tooLarge = Object.assign(Object.create(null), this.state.tooLarge);
     }
     const state = this.state;
+    this.dropConfigBases(state);
     const remote = await this.deps.getRemote();
     await this.pull(remote, state);
-    const rules = this.rules();
-    const vault = this.deps.app.vault;
-    const files = vault.getFiles();
+    const files = await this.notes.scan();
+    if (Object.values(settings.configSync).some(Boolean)) files.push(...await this.deps.config.scan());
     const allLocal = new Map(files.map(file => [file.path, file]));
     const local = new Map<string, LocalFile>();
     const excluded = new Set<string>();
     let scanned = 0;
     await parallel(files, 8, async file => {
       scanned++;
-      const { path } = file;
-      const { mtime, size } = file.stat;
-      if (!isSyncable(path, rules, size)) { excluded.add(path); return; }
+      const { path, mtime, size } = file;
+      if (!this.accepts(path, size)) { excluded.add(path); return; }
       let cached = state.localCache[path];
       if (!cached || cached.mtime !== mtime || cached.size !== size) {
         this.deps.onStatus('syncing', path, { phase: 'Scanning', done: scanned, total: files.length });
-        const bytes = new Uint8Array(await vault.readBinary(file));
-        if (file.path !== path || file.stat.mtime !== mtime || file.stat.size !== size) {
+        const source = this.filesFor(path);
+        const bytes = await source.read(path);
+        const now = await source.stat(path);
+        if (now?.mtime !== mtime || now.size !== size) {
           excluded.add(path);
           this.rerun = true;
           return;
@@ -242,13 +280,13 @@ export class SyncEngine {
       delete state.tooLarge[path];
       local.set(path, { path, ...cached });
     });
-    for (const file of Object.values(state.mirror)) if (!isSyncable(file.path, rules, file.size)) excluded.add(file.path);
+    for (const file of Object.values(state.mirror)) if (!this.accepts(file.path, file.size)) excluded.add(file.path);
     const remoteFiles = new Map<string, RemoteFile>();
     for (const file of Object.values(state.mirror)) if (!excluded.has(file.path)) remoteFiles.set(file.path, file);
     const base = new Map<string, BaseEntry>();
     for (const [path, entry] of Object.entries(state.base)) {
-      const knownSize = allLocal.get(path)?.stat.size ?? state.mirror[entry.rkey]?.size ?? state.localCache[path]?.size;
-      if (knownSize !== undefined && isSyncable(path, rules, knownSize) && !excluded.has(path)) base.set(path, entry);
+      const knownSize = allLocal.get(path)?.size ?? state.mirror[entry.rkey]?.size ?? state.localCache[path]?.size;
+      if (knownSize !== undefined && this.accepts(path, knownSize) && !excluded.has(path)) base.set(path, entry);
     }
     const actions = planSync({ local: new Map([...local].filter(([p]) => !excluded.has(p))), remote: remoteFiles, base });
     const threshold = Math.max(10, Math.floor(0.2 * Object.keys(state.base).length));
@@ -260,7 +298,7 @@ export class SyncEngine {
         return;
       }
     }
-    let failures = 0, wroteRemote = false, done = 0;
+    let failures = 0, configFailures = 0, wroteRemote = false, done = 0;
     await parallel(actions, 4, async action => {
       if (this.stopped) return;
       const detail = `${ACTION_LABELS[action.kind]} ${action.path}`;
@@ -271,23 +309,32 @@ export class SyncEngine {
         const kind = classifyError(error);
         if (kind === 'auth' || kind === 'offline' || kind === 'space-gone') throw error;
         failures++;
+        if (this.isConfig(action.path)) configFailures++;
         console.warn(`ATProto sync: ${action.kind} ${action.path} failed`, error);
       }
       this.deps.onStatus('syncing', detail, { phase: 'Syncing', done: ++done, total: actions.length });
     });
+    // Hold the reload prompt until the whole set has arrived.
+    if (this.configApplied && !configFailures && !this.stopped) {
+      this.configApplied = false;
+      this.deps.onConfigApplied();
+    }
     if (wroteRemote) await this.pull(remote, state);
     this.backoff = 0;
     this.restartTimers();
     this.deps.onStatus('idle', failures ? `${failures} files failed` : `Synced ${new Date().toLocaleTimeString()}`);
   }
 
-  private async readUnchanged(path: string, scanned: LocalFile | undefined): Promise<{ file: TFile; bytes: Uint8Array } | null> {
-    const vault = this.deps.app.vault;
-    const file = vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile) || !scanned || file.stat.mtime !== scanned.mtime || file.stat.size !== scanned.size) return null;
-    const bytes = new Uint8Array(await vault.readBinary(file));
-    if (await sha256Hex(bytes) !== scanned.hash || file.stat.mtime !== scanned.mtime || file.stat.size !== scanned.size) return null;
-    return { file, bytes };
+  private async readUnchanged(path: string, scanned: LocalFile | undefined): Promise<Uint8Array | null> {
+    if (!scanned) return null;
+    const files = this.filesFor(path);
+    const unchanged = async () => {
+      const stat = await files.stat(path);
+      return stat?.mtime === scanned.mtime && stat.size === scanned.size;
+    };
+    if (!await unchanged()) return null;
+    const bytes = await files.read(path);
+    return await sha256Hex(bytes) === scanned.hash && await unchanged() ? bytes : null;
   }
 
   private async remoteBytes(remote: RemoteVault, file: RemoteFile): Promise<Uint8Array> {
@@ -302,52 +349,39 @@ export class SyncEngine {
   }
 
   private async writeLocal(path: string, bytes: Uint8Array, mtime: number, scanned?: LocalFile): Promise<boolean> {
-    const vault = this.deps.app.vault;
-    const existing = vault.getAbstractFileByPath(path);
-    if (existing) {
-      const current = await this.readUnchanged(path, scanned);
-      if (!current) { this.rerun = true; return false; }
-      await vault.modifyBinary(current.file, Uint8Array.from(bytes).buffer, { mtime });
-    } else {
-      if (scanned) { this.rerun = true; return false; }
-      const parts = path.split('/'); parts.pop();
-      let dir = '';
-      for (const part of parts) {
-        dir = dir ? `${dir}/${part}` : part;
-        if (!vault.getAbstractFileByPath(dir)) {
-          try { await vault.createFolder(dir); }
-          catch (error) { if (!vault.getAbstractFileByPath(dir)) throw error; }
-        }
-      }
-      await vault.createBinary(path, Uint8Array.from(bytes).buffer, { ctime: mtime, mtime });
-    }
+    const files = this.filesFor(path);
+    const unchanged = await files.stat(path) ? await this.readUnchanged(path, scanned) !== null : !scanned;
+    if (!unchanged) { this.rerun = true; return false; }
+    await files.write(path, bytes, mtime);
+    if (this.isConfig(path)) this.configApplied = true;
     return true;
   }
 
   private async execute(action: Action, state: SyncState, remote: RemoteVault, local: Map<string, LocalFile>, remoteFiles: Map<string, RemoteFile>): Promise<boolean> {
     const path = action.path, l = local.get(path), r = remoteFiles.get(path), b = state.base[path];
-    const vault = this.deps.app.vault;
+    const vault = this.deps.app.vault, files = this.filesFor(path), config = this.isConfig(path);
     if (action.kind === 'forget') { if (b) { await this.deps.baseCache.delete(b.rkey); delete state.base[path]; } return false; }
     if (action.kind === 'adopt') {
       const current = await this.readUnchanged(path, l);
       if (!current || !r) { this.rerun = true; return false; }
-      await this.cacheBase(r, r.rkey, current.bytes);
+      await this.cacheBase(r, r.rkey, current);
       state.base[path] = { rkey: r.rkey, hash: r.hash };
       return false;
     }
     if (action.kind === 'deleteLocal') {
       const current = await this.readUnchanged(path, l);
       if (!current) { this.rerun = true; return false; }
-      await this.deps.app.fileManager.trashFile(current.file);
+      await files.remove(path);
+      if (config) this.configApplied = true;
       if (b) await this.deps.baseCache.delete(b.rkey);
       delete state.base[path]; delete state.localCache[path];
       return false;
     }
     if (action.kind === 'deleteRemote') {
       if (!r) return false;
-      if (vault.getAbstractFileByPath(path) || await remote.getFileCid(r.rkey) !== r.cid) { this.rerun = true; return false; }
+      if (await files.stat(path) || await remote.getFileCid(r.rkey) !== r.cid) { this.rerun = true; return false; }
       // Recheck local absence after the network round trip.
-      if (vault.getAbstractFileByPath(path)) { this.rerun = true; return false; }
+      if (await files.stat(path)) { this.rerun = true; return false; }
       await remote.deleteFile(r.rkey);
       if (b) await this.deps.baseCache.delete(b.rkey);
       delete state.base[path];
@@ -358,7 +392,7 @@ export class SyncEngine {
       if (!current || !l) { this.rerun = true; return false; }
       const rkey = await this.deps.codec.rkeyFor(path);
       if (await remote.getFileCid(rkey) !== (state.mirror[rkey]?.cid ?? null)) { this.rerun = true; return false; }
-      const stored = await this.deps.codec.encodeBlob(current.bytes, rkey);
+      const stored = await this.deps.codec.encodeBlob(current, rkey);
       let blob;
       try { blob = await remote.uploadBlob(stored); }
       catch (error) {
@@ -373,28 +407,37 @@ export class SyncEngine {
       if (await remote.getFileCid(rkey) !== (state.mirror[rkey]?.cid ?? null)) { this.rerun = true; return false; }
       await remote.putFile(rkey, { ...fields, blob, updatedAt: new Date().toISOString(), deviceId: this.deps.getSettings().deviceId });
       state.base[path] = { rkey, hash: l.hash };
-      await this.cacheBase(l, rkey, current.bytes);
+      await this.cacheBase(l, rkey, current);
       return true;
     }
     if (!r) return false;
+    // Config conflicts: a device syncing a file for the first time takes the remote version, so that
+    // the defaults of a new install cannot replace real settings. After that the newest version wins.
+    if (config && action.kind === 'conflict' && b && l && l.mtime >= r.mtime) {
+      state.base[path] = { rkey: r.rkey, hash: r.hash };
+      this.rerun = true;
+      return false;
+    }
     const bytes = await this.remoteBytes(remote, r);
-    if (action.kind === 'download') {
+    if (action.kind === 'download' || config) {
       if (!await this.writeLocal(path, bytes, r.mtime, l)) return false;
-      const file = vault.getAbstractFileByPath(path);
-      if (file instanceof TFile) state.localCache[path] = { mtime: file.stat.mtime, size: file.stat.size, hash: r.hash };
+      const stat = await files.stat(path);
+      if (stat) state.localCache[path] = { mtime: stat.mtime, size: stat.size, hash: r.hash };
       state.base[path] = { rkey: r.rkey, hash: r.hash };
       await this.cacheBase(r, r.rkey, bytes);
       return false;
     }
     const current = await this.readUnchanged(path, l);
     if (!current || !l) { this.rerun = true; return false; }
-    const remoteText = fromUtf8(bytes), localText = fromUtf8(current.bytes);
-    const baseText = b && isMergeable(path) && current.bytes.length <= MAX_BASE_BYTES && bytes.length <= MAX_BASE_BYTES
+    const remoteText = fromUtf8(bytes), localText = fromUtf8(current);
+    const baseText = b && isMergeable(path) && current.length <= MAX_BASE_BYTES && bytes.length <= MAX_BASE_BYTES
       ? await this.deps.baseCache.get(b.rkey, b.hash) : null;
     const merged = baseText !== null && baseText !== undefined ? mergeText(baseText, localText, remoteText) : null;
     if (merged !== null) {
+      const file = vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) { this.rerun = true; return false; }
       let applied = false;
-      await vault.process(current.file, text => { if (text !== localText) return text; applied = true; return merged; });
+      await vault.process(file, text => { if (text !== localText) return text; applied = true; return merged; });
       if (!applied) { this.rerun = true; return false; }
       state.base[path] = { rkey: r.rkey, hash: r.hash };
       await this.cacheBase(r, r.rkey, bytes);
@@ -411,7 +454,7 @@ export class SyncEngine {
     const ext = stem === desired ? '' : desired.slice(dot);
     let copy = desired, n = 2;
     while (vault.getAbstractFileByPath(copy)) copy = `${stem} ${n++}${ext}`;
-    await vault.createBinary(copy, Uint8Array.from(remoteWins ? current.bytes : bytes).buffer);
+    await vault.createBinary(copy, Uint8Array.from(remoteWins ? current : bytes).buffer);
     if (remoteWins && !await this.writeLocal(path, bytes, r.mtime, l)) return false;
     state.base[path] = { rkey: r.rkey, hash: r.hash };
     await this.cacheBase(r, r.rkey, bytes);

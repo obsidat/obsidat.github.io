@@ -17,6 +17,7 @@ data.json
 # Sync state: contains note paths and plaintext note contents
 /sync-state.json
 /base/
+/config-backup/
 
 # Exclude macOS Finder (System Explorer) View States
 .DS_Store

@@ -1,5 +1,6 @@
 import { Platform, type Plugin } from 'obsidian';
 import { toBase32Lower } from './sync/bytes';
+import type { ConfigCategory } from './sync/config-rules';
 
 export function secretId(skey: string): string { return `obsidat-vault-key-${skey}`; }
 
@@ -14,16 +15,18 @@ export interface Settings {
   deviceId: string;
   deviceName: string;
   shares: Record<string, { rkey: string; uri: string }>;
+  configSync: Record<ConfigCategory, boolean>;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   autoSync: true, pollIntervalSec: 30, excludedFolders: [], maxFileSizeMB: 50,
   deviceId: '', deviceName: Platform.isMobile ? 'mobile' : 'desktop', shares: {},
+  configSync: { core: false, appearance: false },
 };
 
 export async function loadSettings(plugin: Plugin): Promise<Settings> {
   const saved = await plugin.loadData() as Partial<Settings> | null;
-  const settings = { ...DEFAULT_SETTINGS, ...saved };
+  const settings = { ...DEFAULT_SETTINGS, ...saved, configSync: { ...DEFAULT_SETTINGS.configSync, ...saved?.configSync } };
   if (!settings.deviceId) settings.deviceId = toBase32Lower(crypto.getRandomValues(new Uint8Array(5)));
   settings.pollIntervalSec = Math.max(10, Math.min(300, settings.pollIntervalSec || 30));
   settings.excludedFolders = Array.isArray(settings.excludedFolders) ? settings.excludedFolders : [];

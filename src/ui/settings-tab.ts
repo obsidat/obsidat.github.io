@@ -4,8 +4,14 @@ import { secretId } from '../settings';
 import { createVault, listVaults, type RemoteVaultInfo } from '../remote';
 import { toBase64 } from '../sync/bytes';
 import { generateVaultKey, unwrapVaultKey, wrapVaultKey, WrongPassphraseError } from '../sync/codec';
-import { CreateVaultModal, PassphraseModal, PickVaultModal } from './connect';
+import type { ConfigCategory } from '../sync/config-rules';
+import { ConfirmModal, CreateVaultModal, PassphraseModal, PickVaultModal } from './connect';
 import { unshareFile } from '../share/share';
+
+const CONFIG_CATEGORIES: { id: ConfigCategory; name: string; desc: string }[] = [
+  { id: 'core', name: 'App settings', desc: 'Editor and file settings, hotkeys, and core plugins with their settings.' },
+  { id: 'appearance', name: 'Appearance', desc: 'Appearance settings, themes and CSS snippets.' },
+];
 
 export class SyncSettingsTab extends PluginSettingTab {
   constructor(app: App, private readonly plugin: AtprotoSyncPlugin) { super(app, plugin); }
@@ -49,6 +55,12 @@ export class SyncSettingsTab extends PluginSettingTab {
     const { did } = await p.auth.signIn(handle.trim());
     if (s.did && s.did !== did) await p.leaveVault();
     s.did = did; s.handle = handle.trim(); await p.saveSettings(); await p.startEngine();
+  }
+  private async setConfigSync({ id, name }: typeof CONFIG_CATEGORIES[number], enabled: boolean): Promise<void> {
+    if (enabled && !await new ConfirmModal(this.app, `Sync “${name}” on this device? Where the vault already has a version of a file, it replaces the one on this device. Replaced files are backed up in the config-backup folder of this plugin. Everything else is uploaded.`).openResult()) return;
+    this.plugin.settings.configSync[id] = enabled;
+    await this.plugin.saveSettings();
+    if (enabled) this.plugin.engine?.joinConfig(id);
   }
   hide(): void {
     this.plugin.onStatusChange = undefined;
@@ -113,6 +125,12 @@ export class SyncSettingsTab extends PluginSettingTab {
     new Setting(containerEl).setName('Excluded folders').setDesc('One folder per line').addTextArea(t => t.setValue(s.excludedFolders.join('\n')).onChange(v => { s.excludedFolders = v.split('\n').map(x => x.trim()).filter(Boolean); void p.saveSettings().catch(e => p.showError(e)); }));
     new Setting(containerEl).setName('Maximum file size (MB)').addText(t => { t.inputEl.type = 'number'; t.inputEl.min = '1'; t.setValue(String(s.maxFileSizeMB)).onChange(v => { const n = Number(v); if (Number.isFinite(n) && n > 0) { s.maxFileSizeMB = n; void p.saveSettings().catch(e => p.showError(e)); } }); });
     new Setting(containerEl).setName('Device name').addText(t => t.setValue(s.deviceName).onChange(v => { s.deviceName = v; void p.saveSettings().catch(e => p.showError(e)); }));
+    if (s.vault) {
+      new Setting(containerEl).setName('Obsidian settings').setHeading()
+        .setDesc('These choices apply to this device only. Workspace layout and community plugins are not synced.');
+      for (const category of CONFIG_CATEGORIES) new Setting(containerEl).setName(category.name).setDesc(category.desc)
+        .addToggle(t => t.setValue(s.configSync[category.id]).onChange(v => this.run(() => this.setConfigSync(category, v))));
+    }
     new Setting(containerEl).setName('Sharing').setHeading();
     for (const [path, share] of Object.entries(s.shares)) new Setting(containerEl).setName(path).setDesc(share.uri)
       .addButton(b => b.setButtonText('Copy link').onClick(() => { void navigator.clipboard.writeText(share.uri).catch(e => p.showError(e)); }))
