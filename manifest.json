@@ -1,9 +1,9 @@
 {
 	"id": "atproto-obsidian-sync",
 	"name": "ATProto Sync",
-	"version": "1.0.0",
-	"minAppVersion": "0.15.0",
-	"description": "Privately and securely synchronize your vault to the AT Protocol",
+	"version": "2.0.0",
+	"minAppVersion": "1.11.4",
+	"description": "Sync your vault to your AT Protocol account (private spaces, optional encryption) and share notes as web pages",
 	"author": "Obsidian",
 	"authorUrl": "https://obsidat.github.io",
 	"fundingUrl": "https://github.com/obsidat",

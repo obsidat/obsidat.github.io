@@ -1,0 +1,12 @@
+{
+  "client_id": "https://obsidat.github.io/oauth-client-metadata.json",
+  "client_name": "ATProto Sync for Obsidian",
+  "client_uri": "https://obsidat.github.io",
+  "redirect_uris": ["https://obsidat.github.io/oauth/callback.html"],
+  "scope": "atproto repo:blue.zio.atfile.upload blob:*/* space:io.github.obsidat.sync.vault?collection=io.github.obsidat.sync.file&collection=io.github.obsidat.sync.manifest&manage=create&manage=delete",
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "application_type": "web",
+  "dpop_bound_access_tokens": true
+}

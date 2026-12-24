@@ -1,0 +1,13 @@
+{
+  "lexicon": 1,
+  "id": "io.github.obsidat.sync.vault",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "any",
+      "title": "Obsidian vault",
+      "description": "A synced Obsidian vault",
+      "collections": ["io.github.obsidat.sync.file", "io.github.obsidat.sync.manifest"]
+    }
+  }
+}

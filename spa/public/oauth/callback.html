@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Returning to Obsidian</title></head>
+<body>
+  <p>Returning to Obsidian…</p>
+  <p><a id="return-link">Open Obsidian manually</a></p>
+  <script>
+    const url = 'obsidian://atproto-sync-oauth?' + (location.hash.slice(1) || location.search.slice(1));
+    document.getElementById('return-link').href = url;
+    location.replace(url);
+  </script>
+</body>
+</html>

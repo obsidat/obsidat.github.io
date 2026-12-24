@@ -1,7 +1,15 @@
 # atproto-obsidian-sync
 
-**NOTE: atproto-obsidian-sync has not been security audited or battle-tested. For production use, if you care about your data, I highly recommend you use something like SFTP to a secure server, or another backup tool such as Borg, Kopia, Rclone with encryption, Restic, etc. For syncing between your mobile and desktop devices, consider Syncthing or the official Obsidian sync functionality.**
+**This plugin has not been security audited or battle-tested. Keep independent backups of your vault.**
 
-**One limitation of atproto-obsidian-sync is your keys are stored in the database (in encrypted form), so if your passphrase is compromised, all your files are also compromised. Because of the open and public nature of records on the AT Protocol, key rotation probably wouldn't be too useful to prevent this kind of attack, as attackers can store copies of your encrypted data ahead of time.**
+Version 2 stores vault files in a personal AT Protocol space and requires a Spaces-enabled account and OAuth. Existing `io.github.obsidat.*` records from earlier versions are not migrated.
+
+Create or join a vault in the plugin settings. Encryption is optional and chosen when the vault is created. Without encryption, the PDS host can read the vault; with encryption, losing the passphrase means losing access to its encrypted contents. Merge-base files are stored as plaintext in the local plugin directory even for encrypted vaults. Hidden paths, including `.obsidian`, are not synced.
+
+Automatic sync pushes local edits and polls for remote changes. Markdown and text changes can be merged; unresolved conflicts retain a separate copy. The protocol does not provide compare-and-swap for space writes, so simultaneous writes can still overwrite each other in the window after the plugin's pre-write check.
+
+Sharing publishes selected files as public `blue.zio.atfile.upload` records. Do not share sensitive content. The viewer and OAuth metadata must be deployed to GitHub Pages before sign-in or public links work.
+
+Build the plugin with `pnpm install && pnpm build`; run its tests with `pnpm test`. Build the standalone viewer with `cd spa && pnpm install && pnpm build`.
 
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

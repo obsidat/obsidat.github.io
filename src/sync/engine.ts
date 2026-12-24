@@ -1,0 +1,411 @@
+import { Notice, TFile, type App, type EventRef } from 'obsidian';
+import { XrpcResponseError } from '@atproto/lex';
+import { io } from '../lexicons/index.js';
+import { classifyError, InvalidRemoteFileError, parseCid, type RemoteVault } from '../remote';
+import { fromBase64, fromUtf8, sha256Hex, toBase64, utf8 } from './bytes';
+import type { VaultCodec } from './codec';
+import { conflictCopyPath, isMergeable, mergeText } from './merge';
+import { planSync, type Action, type BaseEntry, type LocalFile, type RemoteFile } from './planner';
+import { isSyncable } from './rules';
+import type { SyncState } from './state';
+import type { BaseCache, StateStore } from './store';
+
+export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'paused' | 'error' | 'signed-out' | 'disabled';
+export interface SyncSettings {
+  vault?: { skey: string };
+  autoSync: boolean;
+  pollIntervalSec: number;
+  excludedFolders: string[];
+  maxFileSizeMB: number;
+  deviceId: string;
+  deviceName: string;
+}
+export interface SyncEngineDeps {
+  app: App;
+  getSettings(): SyncSettings;
+  getRemote(): Promise<RemoteVault>;
+  codec: VaultCodec;
+  store: StateStore;
+  baseCache: BaseCache;
+  onStatus(status: SyncStatus, detail?: string): void;
+  confirm(message: string): Promise<boolean>;
+  registerEvent?(event: EventRef): void;
+  registerInterval?(id: number): void;
+}
+type Reason = 'startup' | 'local-change' | 'poll' | 'manual';
+const MAX_BASE_BYTES = 1024 * 1024;
+
+async function parallel<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let index = 0;
+  let error: unknown;
+  let failed = false;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (!failed && index < items.length) {
+      const item = items[index++];
+      try { await fn(item); } catch (e) { failed = true; error = e; }
+    }
+  });
+  await Promise.all(workers);
+  if (failed) throw error;
+}
+
+export class SyncEngine {
+  private state?: SyncState;
+  private running = false;
+  private active?: Promise<void>;
+  private rerun = false;
+  private paused = false;
+  private stopped = true;
+  private disabled = false;
+  private debounce?: number;
+  private timer?: number;
+  private backoff = 0;
+  private events: EventRef[] = [];
+  private readonly visibility = () => { if (!document.hidden) this.requestSync('poll'); };
+
+  constructor(private readonly deps: SyncEngineDeps) {}
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.disabled = false;
+    const vault = this.deps.app.vault;
+    const changed = (path: string, size = 0) => {
+      const s = this.rules();
+      if (isSyncable(path, s, size)) this.requestSync('local-change');
+    };
+    for (const event of [
+      vault.on('create', file => changed(file.path, file instanceof TFile ? file.stat.size : 0)),
+      vault.on('modify', file => changed(file.path, file instanceof TFile ? file.stat.size : 0)),
+      vault.on('delete', file => changed(file.path)),
+      vault.on('rename', (file, oldPath) => { changed(oldPath); changed(file.path, file instanceof TFile ? file.stat.size : 0); }),
+    ]) { this.events.push(event); this.deps.registerEvent?.(event); }
+    document.addEventListener('visibilitychange', this.visibility);
+    this.restartTimers();
+  }
+
+  restartTimers(): void {
+    if (this.timer !== undefined) window.clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.stopped || this.disabled) return;
+    const delay = Math.max(this.deps.getSettings().pollIntervalSec * 1000, this.backoff);
+    this.timer = window.setTimeout(() => { this.timer = undefined; this.requestSync('poll'); this.restartTimers(); }, delay);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.rerun = false;
+    if (this.debounce !== undefined) window.clearTimeout(this.debounce);
+    if (this.timer !== undefined) window.clearTimeout(this.timer);
+    this.debounce = this.timer = undefined;
+    document.removeEventListener('visibilitychange', this.visibility);
+    for (const event of this.events) this.deps.app.vault.offref(event);
+    this.events = [];
+  }
+
+  /** Wait for in-flight I/O and the final state save before clearing or rebinding a vault. */
+  async stopAndWait(): Promise<void> {
+    this.stop();
+    while (this.active) {
+      const active = this.active;
+      await active;
+      if (this.active === active) this.active = undefined;
+    }
+  }
+
+  requestSync(reason: Reason): void {
+    if (this.stopped || this.disabled) return;
+    if ((reason === 'poll' || reason === 'local-change') && !this.deps.getSettings().autoSync) return;
+    if (reason === 'poll' && document.hidden) return;
+    if (reason === 'manual') this.paused = false;
+    if (this.paused) return;
+    if (reason === 'local-change') {
+      if (this.debounce !== undefined) window.clearTimeout(this.debounce);
+      this.debounce = window.setTimeout(() => { this.debounce = undefined; this.schedule(); }, 3000);
+      return;
+    }
+    if (this.debounce !== undefined) window.clearTimeout(this.debounce);
+    this.debounce = undefined;
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.running) { this.rerun = true; return; }
+    this.active = this.run();
+  }
+
+  private rules() {
+    const settings = this.deps.getSettings();
+    return { excludedFolders: settings.excludedFolders, maxFileBytes: settings.maxFileSizeMB * 1024 * 1024 };
+  }
+
+  private async run(): Promise<void> {
+    this.running = true;
+    try {
+      for (let i = 0; i < 3 && !this.stopped && !this.paused; i++) {
+        this.rerun = false;
+        await this.cycle();
+        if (!this.rerun || i === 2) { this.rerun = false; break; }
+      }
+    } catch (error) {
+      this.rerun = false;
+      console.warn('ATProto sync failed', error);
+      const kind = classifyError(error);
+      if (kind === 'offline') {
+        this.backoff = this.backoff ? Math.min(this.backoff * 2, 300000) : 30000;
+        this.restartTimers();
+        this.deps.onStatus('offline');
+      } else if (kind === 'auth') this.deps.onStatus('signed-out');
+      else if (kind === 'space-gone') {
+        this.disabled = true;
+        this.restartTimers();
+        this.deps.onStatus('disabled');
+        new Notice('The remote vault no longer exists.');
+      } else this.deps.onStatus('error', error instanceof Error ? error.message : String(error));
+    } finally {
+      if (this.state) {
+        try { await this.deps.store.save(this.state); }
+        catch (error) { console.warn('Could not save sync state', error); this.deps.onStatus('error', 'Could not save sync state'); }
+      }
+      this.running = false;
+      if (this.rerun && !this.stopped && !this.paused && !this.disabled) this.schedule();
+    }
+  }
+
+  private async pull(remote: RemoteVault, state: SyncState): Promise<void> {
+    const head = state.head && { rev: state.head.rev, state: fromBase64(state.head.state) };
+    const result = await remote.pull(head, (collection, rkey) =>
+      collection === io.github.obsidat.sync.file.$type && state.mirror[rkey] ? parseCid(state.mirror[rkey].cid) : null);
+    if (result.type === 'empty') { state.mirror = {}; state.head = undefined; return; }
+    const mirror = result.type === 'snapshot' ? {} as Record<string, RemoteFile> : { ...state.mirror };
+    const records = result.type === 'snapshot' ? result.records : result.changes;
+    for (const record of records) {
+      if (record.collection !== io.github.obsidat.sync.file.$type) continue;
+      if (!record.cid) { delete mirror[record.rkey]; continue; }
+      // Validate every returned file, including unchanged CIDs, before committing either mirror or head.
+      if (!record.record) throw new InvalidRemoteFileError(record.rkey);
+      mirror[record.rkey] = await remote.toRemoteFile(record.rkey, record.cid.toString(), record.record, this.deps.codec);
+    }
+    const paths = new Set<string>();
+    for (const file of Object.values(mirror)) {
+      if (paths.has(file.path)) throw new InvalidRemoteFileError(file.rkey);
+      paths.add(file.path);
+    }
+    state.mirror = mirror;
+    state.head = { rev: result.head.rev, state: toBase64(result.head.state) };
+  }
+
+  private async cycle(): Promise<void> {
+    this.deps.onStatus('syncing');
+    const settings = this.deps.getSettings();
+    if (!settings.vault) throw new Error('No vault selected');
+    if (!this.state) {
+      this.state = await this.deps.store.load(settings.vault.skey);
+      // Vault paths are arbitrary strings, including JavaScript prototype keys.
+      this.state.base = Object.assign(Object.create(null), this.state.base);
+      this.state.localCache = Object.assign(Object.create(null), this.state.localCache);
+      this.state.tooLarge = Object.assign(Object.create(null), this.state.tooLarge);
+    }
+    const state = this.state;
+    const remote = await this.deps.getRemote();
+    await this.pull(remote, state);
+    const rules = this.rules();
+    const vault = this.deps.app.vault;
+    const files = vault.getFiles();
+    const allLocal = new Map(files.map(file => [file.path, file]));
+    const local = new Map<string, LocalFile>();
+    const excluded = new Set<string>();
+    await parallel(files, 8, async file => {
+      const { path } = file;
+      const { mtime, size } = file.stat;
+      if (!isSyncable(path, rules, size)) { excluded.add(path); return; }
+      let cached = state.localCache[path];
+      if (!cached || cached.mtime !== mtime || cached.size !== size) {
+        const bytes = new Uint8Array(await vault.readBinary(file));
+        if (file.path !== path || file.stat.mtime !== mtime || file.stat.size !== size) {
+          excluded.add(path);
+          this.rerun = true;
+          return;
+        }
+        cached = { mtime, size, hash: await sha256Hex(bytes) };
+        state.localCache[path] = cached;
+      }
+      if (state.tooLarge[path] === cached.hash) { excluded.add(path); return; }
+      delete state.tooLarge[path];
+      local.set(path, { path, ...cached });
+    });
+    for (const file of Object.values(state.mirror)) if (!isSyncable(file.path, rules, file.size)) excluded.add(file.path);
+    const remoteFiles = new Map<string, RemoteFile>();
+    for (const file of Object.values(state.mirror)) if (!excluded.has(file.path)) remoteFiles.set(file.path, file);
+    const base = new Map<string, BaseEntry>();
+    for (const [path, entry] of Object.entries(state.base)) {
+      const knownSize = allLocal.get(path)?.stat.size ?? state.mirror[entry.rkey]?.size ?? state.localCache[path]?.size;
+      if (knownSize !== undefined && isSyncable(path, rules, knownSize) && !excluded.has(path)) base.set(path, entry);
+    }
+    const actions = planSync({ local: new Map([...local].filter(([p]) => !excluded.has(p))), remote: remoteFiles, base });
+    const threshold = Math.max(10, Math.floor(0.2 * Object.keys(state.base).length));
+    for (const [kind, message] of [['deleteLocal', 'Remote vault wants to trash'], ['deleteRemote', 'Local changes delete']] as const) {
+      const count = actions.filter(action => action.kind === kind).length;
+      if (count > threshold && !await this.deps.confirm(`${message} ${count} ${kind === 'deleteLocal' ? 'local' : 'remote'} files. Apply?`)) {
+        this.paused = true;
+        this.deps.onStatus('paused', 'deletions pending confirmation');
+        return;
+      }
+    }
+    let failures = 0, wroteRemote = false;
+    await parallel(actions, 4, async action => {
+      if (this.stopped) return;
+      try {
+        if (await this.execute(action, state, remote, local, remoteFiles)) wroteRemote = true;
+      } catch (error) {
+        const kind = classifyError(error);
+        if (kind === 'auth' || kind === 'offline' || kind === 'space-gone') throw error;
+        failures++;
+        console.warn(`ATProto sync: ${action.kind} ${action.path} failed`, error);
+      }
+    });
+    if (wroteRemote) await this.pull(remote, state);
+    this.backoff = 0;
+    this.restartTimers();
+    this.deps.onStatus('idle', failures ? `${failures} files failed` : `Synced ${new Date().toLocaleTimeString()}`);
+  }
+
+  private async readUnchanged(path: string, scanned: LocalFile | undefined): Promise<{ file: TFile; bytes: Uint8Array } | null> {
+    const vault = this.deps.app.vault;
+    const file = vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile) || !scanned || file.stat.mtime !== scanned.mtime || file.stat.size !== scanned.size) return null;
+    const bytes = new Uint8Array(await vault.readBinary(file));
+    if (await sha256Hex(bytes) !== scanned.hash || file.stat.mtime !== scanned.mtime || file.stat.size !== scanned.size) return null;
+    return { file, bytes };
+  }
+
+  private async remoteBytes(remote: RemoteVault, file: RemoteFile): Promise<Uint8Array> {
+    const bytes = await this.deps.codec.decodeBlob(await remote.downloadBlob(file.blobCid), file.rkey);
+    if (await sha256Hex(bytes) !== file.hash || bytes.length !== file.size) throw new Error(`Remote content hash or size mismatch: ${file.path}`);
+    return bytes;
+  }
+
+  private async cacheBase(file: RemoteFile | LocalFile, rkey: string, bytes: Uint8Array): Promise<void> {
+    if (isMergeable(file.path) && bytes.length <= MAX_BASE_BYTES) await this.deps.baseCache.set(rkey, fromUtf8(bytes));
+    else await this.deps.baseCache.delete(rkey);
+  }
+
+  private async writeLocal(path: string, bytes: Uint8Array, mtime: number, scanned?: LocalFile): Promise<boolean> {
+    const vault = this.deps.app.vault;
+    const existing = vault.getAbstractFileByPath(path);
+    if (existing) {
+      const current = await this.readUnchanged(path, scanned);
+      if (!current) { this.rerun = true; return false; }
+      await vault.modifyBinary(current.file, Uint8Array.from(bytes).buffer, { mtime });
+    } else {
+      if (scanned) { this.rerun = true; return false; }
+      const parts = path.split('/'); parts.pop();
+      let dir = '';
+      for (const part of parts) {
+        dir = dir ? `${dir}/${part}` : part;
+        if (!vault.getAbstractFileByPath(dir)) {
+          try { await vault.createFolder(dir); }
+          catch (error) { if (!vault.getAbstractFileByPath(dir)) throw error; }
+        }
+      }
+      await vault.createBinary(path, Uint8Array.from(bytes).buffer, { ctime: mtime, mtime });
+    }
+    return true;
+  }
+
+  private async execute(action: Action, state: SyncState, remote: RemoteVault, local: Map<string, LocalFile>, remoteFiles: Map<string, RemoteFile>): Promise<boolean> {
+    const path = action.path, l = local.get(path), r = remoteFiles.get(path), b = state.base[path];
+    const vault = this.deps.app.vault;
+    if (action.kind === 'forget') { if (b) { await this.deps.baseCache.delete(b.rkey); delete state.base[path]; } return false; }
+    if (action.kind === 'adopt') {
+      const current = await this.readUnchanged(path, l);
+      if (!current || !r) { this.rerun = true; return false; }
+      await this.cacheBase(r, r.rkey, current.bytes);
+      state.base[path] = { rkey: r.rkey, hash: r.hash };
+      return false;
+    }
+    if (action.kind === 'deleteLocal') {
+      const current = await this.readUnchanged(path, l);
+      if (!current) { this.rerun = true; return false; }
+      await this.deps.app.fileManager.trashFile(current.file);
+      if (b) await this.deps.baseCache.delete(b.rkey);
+      delete state.base[path]; delete state.localCache[path];
+      return false;
+    }
+    if (action.kind === 'deleteRemote') {
+      if (!r) return false;
+      if (vault.getAbstractFileByPath(path) || await remote.getFileCid(r.rkey) !== r.cid) { this.rerun = true; return false; }
+      // Recheck local absence after the network round trip.
+      if (vault.getAbstractFileByPath(path)) { this.rerun = true; return false; }
+      await remote.deleteFile(r.rkey);
+      if (b) await this.deps.baseCache.delete(b.rkey);
+      delete state.base[path];
+      return true;
+    }
+    if (action.kind === 'upload') {
+      const current = await this.readUnchanged(path, l);
+      if (!current || !l) { this.rerun = true; return false; }
+      const rkey = await this.deps.codec.rkeyFor(path);
+      if (await remote.getFileCid(rkey) !== (state.mirror[rkey]?.cid ?? null)) { this.rerun = true; return false; }
+      const stored = await this.deps.codec.encodeBlob(current.bytes, rkey);
+      let blob;
+      try { blob = await remote.uploadBlob(stored); }
+      catch (error) {
+        if (error instanceof XrpcResponseError && (error.status === 413 || /too large|BlobTooLarge/i.test(`${error.error} ${error.message}`))) {
+          state.tooLarge[path] = l.hash;
+          new Notice(`ATProto sync: ${path} is too large to upload`);
+          return false;
+        }
+        throw error;
+      }
+      const fields = await this.deps.codec.encodeMeta(l, rkey);
+      if (await remote.getFileCid(rkey) !== (state.mirror[rkey]?.cid ?? null)) { this.rerun = true; return false; }
+      await remote.putFile(rkey, { ...fields, blob, updatedAt: new Date().toISOString(), deviceId: this.deps.getSettings().deviceId });
+      state.base[path] = { rkey, hash: l.hash };
+      await this.cacheBase(l, rkey, current.bytes);
+      return true;
+    }
+    if (!r) return false;
+    const bytes = await this.remoteBytes(remote, r);
+    if (action.kind === 'download') {
+      if (!await this.writeLocal(path, bytes, r.mtime, l)) return false;
+      const file = vault.getAbstractFileByPath(path);
+      if (file instanceof TFile) state.localCache[path] = { mtime: file.stat.mtime, size: file.stat.size, hash: r.hash };
+      state.base[path] = { rkey: r.rkey, hash: r.hash };
+      await this.cacheBase(r, r.rkey, bytes);
+      return false;
+    }
+    const current = await this.readUnchanged(path, l);
+    if (!current || !l) { this.rerun = true; return false; }
+    const remoteText = fromUtf8(bytes), localText = fromUtf8(current.bytes);
+    const baseText = b && isMergeable(path) && current.bytes.length <= MAX_BASE_BYTES && bytes.length <= MAX_BASE_BYTES
+      ? await this.deps.baseCache.get(b.rkey, b.hash) : null;
+    const merged = baseText !== null && baseText !== undefined ? mergeText(baseText, localText, remoteText) : null;
+    if (merged !== null) {
+      let applied = false;
+      await vault.process(current.file, text => { if (text !== localText) return text; applied = true; return merged; });
+      if (!applied) { this.rerun = true; return false; }
+      state.base[path] = { rkey: r.rkey, hash: r.hash };
+      await this.cacheBase(r, r.rkey, bytes);
+      this.rerun = true;
+      new Notice(`Merged conflicting edits in ${path}`);
+      return false;
+    }
+    const remoteWins = r.mtime > l.mtime;
+    if (!await this.readUnchanged(path, l)) { this.rerun = true; return false; }
+    const device = this.deps.getSettings().deviceName.replace(/[\\/:<>"|?*\x00-\x1f]/g, '_');
+    const desired = conflictCopyPath(path, device, new Date());
+    const dot = desired.lastIndexOf('.'), slash = desired.lastIndexOf('/');
+    const stem = dot > slash + 1 ? desired.slice(0, dot) : desired;
+    const ext = stem === desired ? '' : desired.slice(dot);
+    let copy = desired, n = 2;
+    while (vault.getAbstractFileByPath(copy)) copy = `${stem} ${n++}${ext}`;
+    await vault.createBinary(copy, Uint8Array.from(remoteWins ? current.bytes : bytes).buffer);
+    if (remoteWins && !await this.writeLocal(path, bytes, r.mtime, l)) return false;
+    state.base[path] = { rkey: r.rkey, hash: r.hash };
+    await this.cacheBase(r, r.rkey, bytes);
+    this.rerun = true;
+    new Notice(`Conflict in ${path}: kept the newer version, saved the other as ${copy}`);
+    return false;
+  }
+}

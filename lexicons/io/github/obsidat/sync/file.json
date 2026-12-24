@@ -1,0 +1,24 @@
+{
+  "lexicon": 1,
+  "id": "io.github.obsidat.sync.file",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": ["blob", "updatedAt", "deviceId"],
+        "properties": {
+          "blob": { "type": "blob" },
+          "updatedAt": { "type": "string", "format": "datetime" },
+          "deviceId": { "type": "string", "maxLength": 64 },
+          "path": { "type": "string", "maxLength": 4096 },
+          "size": { "type": "integer" },
+          "hash": { "type": "string", "description": "Hex SHA-256 of plaintext." },
+          "mtime": { "type": "integer", "description": "Modification time in milliseconds since the epoch." },
+          "enc": { "type": "bytes", "maxLength": 16384, "description": "AES-GCM encrypted JSON containing path, size, hash, and mtime." }
+        }
+      }
+    }
+  }
+}

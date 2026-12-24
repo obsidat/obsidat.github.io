@@ -1,0 +1,32 @@
+{
+  "lexicon": 1,
+  "id": "io.github.obsidat.sync.manifest",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "literal:self",
+      "record": {
+        "type": "object",
+        "required": ["name", "createdAt", "formatVersion"],
+        "properties": {
+          "name": { "type": "string" },
+          "createdAt": { "type": "string", "format": "datetime" },
+          "formatVersion": { "type": "integer", "const": 1 },
+          "encryption": { "type": "ref", "ref": "#encryption" }
+        }
+      }
+    },
+    "encryption": {
+      "type": "object",
+      "required": ["kdf", "logN", "r", "p", "salt", "wrapped"],
+      "properties": {
+        "kdf": { "type": "string" },
+        "logN": { "type": "integer" },
+        "r": { "type": "integer" },
+        "p": { "type": "integer" },
+        "salt": { "type": "bytes" },
+        "wrapped": { "type": "bytes" }
+      }
+    }
+  }
+}
