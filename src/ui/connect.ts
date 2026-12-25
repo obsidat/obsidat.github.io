@@ -1,5 +1,8 @@
 import { Modal, Notice, Setting, type App } from 'obsidian';
+import { encode } from 'uqr';
 import type { RemoteVaultInfo } from '../remote';
+import { NEEDS_ENCRYPTION, type ConfigCategory } from '../sync/config-rules';
+import { CONFIG_TOGGLES } from './config-toggles';
 
 abstract class ResultModal<T> extends Modal {
   private resolveResult?: (value: T | null) => void;
@@ -50,6 +53,50 @@ export class PassphraseModal extends ResultModal<string> {
     new Setting(this.contentEl).addButton(b => b.setButtonText('Unlock').setCta().onClick(() => this.finish(value)))
       .addButton(b => b.setButtonText('Cancel').onClick(() => this.close()));
   }
+}
+
+export interface JoinVaultDetails {
+  account: string;
+  localVault: string;
+  localFiles: number;
+  encrypted: boolean;
+  config: ConfigCategory[];
+}
+
+export class JoinVaultModal extends ResultModal<ConfigCategory[]> {
+  constructor(app: App, private readonly details: JoinVaultDetails) { super(app); }
+  onOpen(): void {
+    const { account, localVault, localFiles, encrypted, config } = this.details;
+    const chosen = new Set(config);
+    this.titleEl.setText('Set up this device');
+    this.contentEl.createEl('p', { text: `Sync the vault “${localVault}” on this device with the account ${account}. You will be asked to sign in.` });
+    if (localFiles) this.contentEl.createEl('p', { cls: 'mod-warning', text: `“${localVault}” already contains ${localFiles} files. They will be combined with the synced vault on all your devices. To avoid that, cancel and open an empty vault first.` });
+    this.contentEl.createEl('p', { text: 'Your notes always sync. Choose which settings to copy from your other devices. They replace the ones in this vault.' });
+    for (const { id, name, desc } of CONFIG_TOGGLES) {
+      if (NEEDS_ENCRYPTION[id] && !encrypted) continue;
+      new Setting(this.contentEl).setName(name).setDesc(desc)
+        .addToggle(t => t.setValue(chosen.has(id)).onChange(v => { if (v) chosen.add(id); else chosen.delete(id); }));
+    }
+    new Setting(this.contentEl).addButton(b => b.setButtonText('Continue').setCta().onClick(() => this.finish([...chosen])))
+      .addButton(b => b.setButtonText('Cancel').onClick(() => this.close()));
+  }
+}
+
+export class SetupCodeModal extends Modal {
+  constructor(app: App, private readonly url: string) { super(app); }
+  onOpen(): void {
+    this.titleEl.setText('Set up another device');
+    this.contentEl.createEl('p', { text: 'Scan this code with the camera of the new device, or open the link there, and follow the steps.' });
+    const { size, data } = encode(this.url, { border: 4 });
+    const svg = this.contentEl.createSvg('svg', { cls: 'atproto-sync-qr', attr: { viewBox: `0 0 ${size} ${size}`, role: 'img', 'aria-label': 'Setup code' } });
+    const path = data.flatMap((row, y) => row.flatMap((dark, x) => dark ? [`M${x} ${y}h1v1h-1z`] : [])).join('');
+    svg.createSvg('path', { attr: { d: path } });
+    this.contentEl.createEl('p', { cls: 'mod-warning', text: 'Keep this private. For an encrypted vault it contains the key, so together with access to your account it is enough to read your notes.' });
+    new Setting(this.contentEl).addButton(b => b.setButtonText('Copy link').onClick(() => {
+      void navigator.clipboard.writeText(this.url).then(() => new Notice('Setup link copied'), () => new Notice('Could not copy the link'));
+    })).addButton(b => b.setButtonText('Done').setCta().onClick(() => this.close()));
+  }
+  onClose(): void { this.contentEl.empty(); }
 }
 
 export class ConfirmModal extends ResultModal<boolean> {

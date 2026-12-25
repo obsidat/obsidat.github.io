@@ -121,6 +121,14 @@ export class RemoteVault {
     return this.space.get(io.github.obsidat.sync.manifest.$type, { rkey: 'self', repo: this.did });
   }
 
+  /** Whether a codec has this vault's key. Also false if the vault has no file to check it against. */
+  async canDecrypt(codec: VaultCodec): Promise<boolean> {
+    const { records: [record] } = await this.space.list(io.github.obsidat.sync.file.$type, { repo: this.did, limit: 1 });
+    if (!record?.valid) return false;
+    try { await codec.decodeMeta(record.value, record.rkey); return true; }
+    catch { return false; }
+  }
+
   async toRemoteFile(rkey: string, cid: string, record: LexMap, codec: VaultCodec): Promise<RemoteFile> {
     try {
       const parsed = io.github.obsidat.sync.file.$parse(record);

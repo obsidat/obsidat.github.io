@@ -43,6 +43,24 @@ describe('remote file validation', () => {
   });
 });
 
+describe('canDecrypt', () => {
+  const check = async (key: Uint8Array | null, records: unknown[]) => {
+    const remote = Object.assign(Object.create(RemoteVault.prototype), { space: { list: async () => ({ records }) } }) as RemoteVault;
+    return remote.canDecrypt(createCodec(key));
+  };
+  it('accepts only the key the vault was written with', async () => {
+    const key = generateVaultKey(), codec = createCodec(key);
+    const rkey = await codec.rkeyFor(meta.path);
+    const records = [{ rkey, valid: true, value: await codec.encodeMeta(meta, rkey) }];
+    expect(await check(key, records)).toBe(true);
+    expect(await check(generateVaultKey(), records)).toBe(false);
+  });
+  it('does not vouch for a key when there is nothing to check', async () => {
+    expect(await check(generateVaultKey(), [])).toBe(false);
+    expect(await check(generateVaultKey(), [{ rkey: 'x', valid: false }])).toBe(false);
+  });
+});
+
 describe('remote utilities', () => {
   it('generates lowercase 16-character vault keys', () => expect(newVaultId()).toMatch(/^[a-z2-7]{16}$/));
   it('classifies errors without requiring navigator', () => {

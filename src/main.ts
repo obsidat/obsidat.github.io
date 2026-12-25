@@ -1,6 +1,6 @@
 import { Notice, Platform, Plugin, TextFileView } from 'obsidian';
 import { AtprotoAuth } from './auth';
-import { PROTOCOL_ACTION } from './constants';
+import { PROTOCOL_ACTION, SETUP_ACTION } from './constants';
 import { deleteVault, RemoteVault } from './remote';
 import { DEFAULT_SETTINGS, loadSettings, secretId, type Settings } from './settings';
 import { fromBase64 } from './sync/bytes';
@@ -8,7 +8,8 @@ import { createCodec } from './sync/codec';
 import { SyncEngine, type SyncProgress, type SyncStatus } from './sync/engine';
 import { ConfigFiles } from './sync/files';
 import { BaseCache, StateStore } from './sync/store';
-import { ConfirmModal } from './ui/connect';
+import { currentSetupUrl, joinFromLink } from './setup';
+import { ConfirmModal, SetupCodeModal } from './ui/connect';
 import { SyncSettingsTab } from './ui/settings-tab';
 import { shareClosure } from './share/closure';
 import { ShareModal } from './share/modal';
@@ -36,6 +37,7 @@ export default class AtprotoSyncPlugin extends Plugin {
   private progressNotice?: Notice;
   private reloadNotice?: Notice;
   private generation = 0;
+  private joining = false;
 
   async onload(): Promise<void> {
     this.settings = await loadSettings(this);
@@ -52,6 +54,11 @@ export default class AtprotoSyncPlugin extends Plugin {
       if (did === this.settings.did && this.status === 'signed-out') void this.startEngine().catch(error => this.showError(error));
     };
     this.registerObsidianProtocolHandler(PROTOCOL_ACTION, p => { void this.auth.handleCallback(p); });
+    this.registerObsidianProtocolHandler(SETUP_ACTION, p => {
+      if (this.joining) return;
+      this.joining = true;
+      void joinFromLink(this, p).catch(error => this.showError(error)).finally(() => { this.joining = false; });
+    });
     if (!Platform.isMobile) {
       this.statusBar = this.addStatusBarItem();
       this.statusBar.addEventListener('click', () => this.engine?.requestSync('manual'));
@@ -65,6 +72,7 @@ export default class AtprotoSyncPlugin extends Plugin {
       void this.saveSettings().catch(error => this.showError(error));
       new Notice(`Automatic sync ${this.settings.autoSync ? 'enabled' : 'disabled'}`);
     } });
+    this.addCommand({ id: 'setup-device', name: 'Set up another device', callback: () => this.showSetupCode() });
     this.addCommand({ id: 'delete-remote-vault', name: 'Delete remote vault', callback: () => { void this.deleteRemoteVault().catch(error => this.showError(error)); } });
     this.addCommand({ id: 'share-file', name: 'Share active file publicly', callback: () => {
       void (async () => {
@@ -85,6 +93,10 @@ export default class AtprotoSyncPlugin extends Plugin {
 
   async saveSettings(): Promise<void> { await this.saveData(this.settings); }
   showError(error: unknown): void { console.error('ATProto Sync', error); new Notice(`ATProto Sync: ${error instanceof Error ? error.message : String(error)}`); }
+  showSetupCode(): void {
+    try { new SetupCodeModal(this.app, currentSetupUrl(this)).open(); }
+    catch (error) { this.showError(error); }
+  }
   syncNow(): void {
     if (this.engine) this.engine.requestSync('manual');
     else if (this.status === 'signed-out') new Notice('ATProto Sync: signed out, reconnect in settings');

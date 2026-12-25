@@ -1,8 +1,9 @@
-/*
-
-This CSS file will be included with your plugin, and
-available in the app when your plugin is enabled.
-
-If your plugin does not need CSS, delete this file.
-
-*/
+/* Always dark on white: many cameras cannot read inverted codes. */
+.atproto-sync-qr {
+  display: block;
+  width: min(100%, 320px);
+  margin: 0 auto;
+  background: #fff;
+  fill: #000;
+  shape-rendering: crispEdges;
+}

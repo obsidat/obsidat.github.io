@@ -1,0 +1,47 @@
+name: Release plugin
+
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the manifest
+        run: test "$(jq -r .version manifest.json)" = "$GITHUB_REF_NAME"
+
+      - uses: pnpm/action-setup@v3
+        with:
+          version: 10
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test
+
+      # An empty vault with the plugin installed, linked from the setup page.
+      - name: Package starter vault
+        run: |
+          config="stage/Synced Vault/.obsidian"
+          plugin="$config/plugins/$(jq -r .id manifest.json)"
+          mkdir -p "$plugin"
+          cp main.js manifest.json styles.css "$plugin/"
+          jq '[.id]' manifest.json > "$config/community-plugins.json"
+          cd stage && zip -r ../starter-vault.zip "Synced Vault"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" main.js manifest.json styles.css starter-vault.zip --title "$GITHUB_REF_NAME" --generate-notes

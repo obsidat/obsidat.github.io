@@ -1,40 +1,19 @@
-import { Notice, PluginSettingTab, Setting, type App } from 'obsidian';
+import { PluginSettingTab, Setting, type App } from 'obsidian';
 import type AtprotoSyncPlugin from '../main';
 import { secretId } from '../settings';
 import { createVault, listVaults, type RemoteVaultInfo } from '../remote';
+import { unlockVault } from '../setup';
 import { toBase64 } from '../sync/bytes';
-import { generateVaultKey, unwrapVaultKey, wrapVaultKey, WrongPassphraseError } from '../sync/codec';
-import { NEEDS_ENCRYPTION, type ConfigCategory } from '../sync/config-rules';
-import { ConfirmModal, CreateVaultModal, PassphraseModal, PickVaultModal } from './connect';
+import { generateVaultKey, wrapVaultKey } from '../sync/codec';
+import { NEEDS_ENCRYPTION } from '../sync/config-rules';
+import { CONFIG_TOGGLES, type ConfigToggle } from './config-toggles';
+import { ConfirmModal, CreateVaultModal, PickVaultModal } from './connect';
 import { unshareFile } from '../share/share';
-
-interface ConfigToggle { id: ConfigCategory; name: string; desc: string; warning?: string }
-const CONFIG_TOGGLES: ConfigToggle[] = [
-  { id: 'core', name: 'App settings', desc: 'Editor and file settings, hotkeys, and core plugins with their settings.' },
-  { id: 'appearance', name: 'Appearance', desc: 'Appearance settings, themes and CSS snippets.' },
-  { id: 'plugins', name: 'Community plugins', desc: 'Installed plugins and which of them are enabled.',
-    warning: 'Plugins installed on your other devices will also run on this one after a reload.' },
-  { id: 'pluginData', name: 'Community plugin settings', desc: 'Can include API keys, which every device joined to this vault receives.',
-    warning: 'Plugin settings can include API keys, which every device joined to this vault receives.' },
-];
 
 export class SyncSettingsTab extends PluginSettingTab {
   constructor(app: App, private readonly plugin: AtprotoSyncPlugin) { super(app, plugin); }
   private run(action: () => Promise<void>): void {
     void action().then(() => this.display()).catch(error => { this.plugin.showError(error); this.display(); });
-  }
-  private async unlock(vault: RemoteVaultInfo): Promise<boolean> {
-    if (!vault.encryption) return true;
-    const passphrase = await new PassphraseModal(this.app, `Unlock ${vault.name}`).openResult();
-    if (passphrase === null) return false;
-    try {
-      const key = await unwrapVaultKey(vault.encryption, passphrase);
-      this.app.secretStorage.setSecret(secretId(vault.skey), toBase64(key));
-      return true;
-    } catch (error) {
-      if (error instanceof WrongPassphraseError) { new Notice('Wrong passphrase'); return false; }
-      throw error;
-    }
   }
   private async setup(): Promise<void> {
     const did = this.plugin.settings.did;
@@ -49,7 +28,7 @@ export class SyncSettingsTab extends PluginSettingTab {
       const key = input.passphrase ? generateVaultKey() : null;
       chosen = await createVault(client, input.name, key && input.passphrase ? await wrapVaultKey(key, input.passphrase) : undefined);
       if (key) this.app.secretStorage.setSecret(secretId(chosen.skey), toBase64(key));
-    } else if (!await this.unlock(chosen)) return;
+    } else if (!await unlockVault(this.app, chosen)) return;
     this.plugin.settings.vault = { skey: chosen.skey, name: chosen.name, encrypted: !!chosen.encryption };
     await this.plugin.saveSettings();
     await this.plugin.startEngine();
@@ -102,9 +81,11 @@ export class SyncSettingsTab extends PluginSettingTab {
             .addButton(b => b.setButtonText('Unlock').onClick(() => this.run(async () => {
               const info = (await listVaults(await p.auth.getClient(s.did!))).find(v => v.skey === vault.skey);
               if (!info?.encryption) throw new Error('Encrypted vault manifest not found');
-              if (await this.unlock(info)) await p.startEngine();
+              if (await unlockVault(this.app, info)) await p.startEngine();
             })));
         }
+        new Setting(containerEl).setName('Set up another device').setDesc('Show a code that connects a new device to this vault.')
+          .addButton(b => b.setButtonText('Show code').onClick(() => p.showSetupCode()));
         new Setting(containerEl).setName('Leave vault').setDesc('The remote vault is not deleted.')
           .addButton(b => b.setButtonText('Leave').onClick(() => this.run(() => p.leaveVault())));
         new Setting(containerEl).setName('Delete remote vault').addButton(b => b.setButtonText('Delete').setWarning().onClick(() => this.run(() => p.deleteRemoteVault())));
