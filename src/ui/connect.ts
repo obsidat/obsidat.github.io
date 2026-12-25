@@ -82,19 +82,26 @@ export class JoinVaultModal extends ResultModal<ConfigCategory[]> {
   }
 }
 
+export function copySetupLink(url: string): void {
+  void navigator.clipboard.writeText(url).then(
+    () => new Notice('Setup link copied. Keep it private: it can unlock your vault.'),
+    () => new Notice('Could not copy the link'),
+  );
+}
+
 export class SetupCodeModal extends Modal {
   constructor(app: App, private readonly url: string) { super(app); }
   onOpen(): void {
     this.titleEl.setText('Set up another device');
-    this.contentEl.createEl('p', { text: 'Scan this code with the camera of the new device, or open the link there, and follow the steps.' });
+    new Setting(this.contentEl).setName('Computer').setDesc('Copy the link, open it in a browser on the other computer and follow the steps.')
+      .addButton(b => b.setButtonText('Copy link').setCta().onClick(() => copySetupLink(this.url)));
+    new Setting(this.contentEl).setName('Phone or tablet').setDesc('Scan this code with its camera and follow the steps.');
     const { size, data } = encode(this.url, { border: 4 });
     const svg = this.contentEl.createSvg('svg', { cls: 'atproto-sync-qr', attr: { viewBox: `0 0 ${size} ${size}`, role: 'img', 'aria-label': 'Setup code' } });
     const path = data.flatMap((row, y) => row.flatMap((dark, x) => dark ? [`M${x} ${y}h1v1h-1z`] : [])).join('');
     svg.createSvg('path', { attr: { d: path } });
-    this.contentEl.createEl('p', { cls: 'mod-warning', text: 'Keep this private. For an encrypted vault it contains the key, so together with access to your account it is enough to read your notes.' });
-    new Setting(this.contentEl).addButton(b => b.setButtonText('Copy link').onClick(() => {
-      void navigator.clipboard.writeText(this.url).then(() => new Notice('Setup link copied'), () => new Notice('Could not copy the link'));
-    })).addButton(b => b.setButtonText('Done').setCta().onClick(() => this.close()));
+    this.contentEl.createEl('p', { cls: 'mod-warning', text: 'Keep the link and code private. For an encrypted vault they contain the key, so together with access to your account they are enough to read your notes.' });
+    new Setting(this.contentEl).addButton(b => b.setButtonText('Done').onClick(() => this.close()));
   }
   onClose(): void { this.contentEl.empty(); }
 }

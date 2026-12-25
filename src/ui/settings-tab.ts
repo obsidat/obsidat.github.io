@@ -84,7 +84,8 @@ export class SyncSettingsTab extends PluginSettingTab {
               if (await unlockVault(this.app, info)) await p.startEngine();
             })));
         }
-        new Setting(containerEl).setName('Set up another device').setDesc('Show a code that connects a new device to this vault.')
+        new Setting(containerEl).setName('Set up another device').setDesc('Open the link on another computer, or scan the code with a phone or tablet.')
+          .addButton(b => b.setButtonText('Copy link').onClick(() => p.copySetupLink()))
           .addButton(b => b.setButtonText('Show code').onClick(() => p.showSetupCode()));
         new Setting(containerEl).setName('Leave vault').setDesc('The remote vault is not deleted.')
           .addButton(b => b.setButtonText('Leave').onClick(() => this.run(() => p.leaveVault())));

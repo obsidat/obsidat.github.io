@@ -9,7 +9,7 @@ import { SyncEngine, type SyncProgress, type SyncStatus } from './sync/engine';
 import { ConfigFiles } from './sync/files';
 import { BaseCache, StateStore } from './sync/store';
 import { currentSetupUrl, joinFromLink } from './setup';
-import { ConfirmModal, SetupCodeModal } from './ui/connect';
+import { ConfirmModal, copySetupLink, SetupCodeModal } from './ui/connect';
 import { SyncSettingsTab } from './ui/settings-tab';
 import { shareClosure } from './share/closure';
 import { ShareModal } from './share/modal';
@@ -95,6 +95,10 @@ export default class AtprotoSyncPlugin extends Plugin {
   showError(error: unknown): void { console.error('ATProto Sync', error); new Notice(`ATProto Sync: ${error instanceof Error ? error.message : String(error)}`); }
   showSetupCode(): void {
     try { new SetupCodeModal(this.app, currentSetupUrl(this)).open(); }
+    catch (error) { this.showError(error); }
+  }
+  copySetupLink(): void {
+    try { copySetupLink(currentSetupUrl(this)); }
     catch (error) { this.showError(error); }
   }
   syncNow(): void {

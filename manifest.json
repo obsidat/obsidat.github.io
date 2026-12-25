@@ -1,7 +1,7 @@
 {
 	"id": "atproto-obsidian-sync",
 	"name": "ATProto Sync",
-	"version": "2.1.0",
+	"version": "2.1.1",
 	"minAppVersion": "1.11.4",
 	"description": "Sync your vault to your AT Protocol account (private spaces, optional encryption) and share notes as web pages",
 	"author": "uwx",

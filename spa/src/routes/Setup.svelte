@@ -42,7 +42,7 @@
 
   <p class="note">The address of this page works like a key to your vault. Do not share it, and close the page when you are done.</p>
 {:else}
-  <p>On a device that already syncs, open the settings of ATProto Sync in Obsidian and choose “Set up another device”. Then scan the code it shows with this device.</p>
+  <p>On a device that already syncs, open the settings of ATProto Sync in Obsidian and choose “Set up another device”. Then copy the link and open it on this device, or scan the code with a phone or tablet.</p>
 {/if}
 
 <style>
